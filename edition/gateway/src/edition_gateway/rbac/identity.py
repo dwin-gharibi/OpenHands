@@ -73,12 +73,14 @@ async def resolve_identity(
     settings: EditionSettings,
     *,
     org_id: str | None = None,
+    select_org: bool = True,
 ) -> RequestIdentity | None:
     """The caller's identity, or None without a valid credential.
 
     Raises 403 (HTTPException) for a suspended person (``UserSuspendedError``) and for an
     explicitly named org they may not use. Accepts HTTP requests and WebSocket handshakes alike.
-    Touches the session's last-seen or the key's last-used time (flushed, not committed).
+    ``select_org=False`` skips org selection (no org, no permissions). Touches the session's
+    last-seen or the key's last-used time (flushed, not committed).
     """
     session, api_key = await _authenticate(request, db, settings)
     credential = session if session is not None else api_key
@@ -89,7 +91,10 @@ async def resolve_identity(
         return None
     if user.status != "active":
         raise UserSuspendedError()
-    org, membership = await _resolve_org(request, db, user, session, api_key, org_id)
+    if select_org:
+        org, membership = await _resolve_org(request, db, user, session, api_key, org_id)
+    else:  # instance-level routes: no org is selected, whatever the headers or session say
+        org, membership = None, None
     if org is None:
         permissions = NO_PERMISSIONS
     else:

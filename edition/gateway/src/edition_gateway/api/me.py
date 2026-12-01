@@ -44,6 +44,7 @@ async def me(request: Request, db: Db) -> dict:
         )
         .order_by(OrgMember.created_at, OrgMember.org_id)
     )
+    bound = identity.api_key.org_id if identity.api_key else None
     active = None
     if identity.org is not None:
         active = {
@@ -60,7 +61,11 @@ async def me(request: Request, db: Db) -> dict:
             "is_instance_admin": user.is_instance_admin,
         },
         "active_org": active,
-        "orgs": [{"id": org.id, "name": org.name, "role": role} for org, role in result.all()],
+        "orgs": [
+            {"id": org.id, "name": org.name, "role": role}
+            for org, role in result.all()
+            if bound in (None, org.id)
+        ],
     }
 
 

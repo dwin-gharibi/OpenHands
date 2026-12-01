@@ -8,7 +8,15 @@ from sqlalchemy import select
 
 from ..db.models import ApiKey, Org, OrgMember
 from ..identity.api_keys import ApiKeyService
-from .common import PREFIX, Db, audit, identity_in_org
+from .common import PREFIX, Db, audit, instance_identity
+
+
+async def _session_identity(request: Request, db: Db):
+    identity = await instance_identity(request, db, allow_bound_key=True)
+    if identity.auth != "session":
+        raise HTTPException(403, "API keys cannot manage API keys")
+    return identity
+
 
 router = APIRouter(prefix=PREFIX)
 
@@ -26,7 +34,7 @@ def _key_json(key: ApiKey) -> dict:
 
 @router.get("/api-keys")
 async def list_api_keys(request: Request, db: Db) -> dict:
-    identity = await identity_in_org(request, db)
+    identity = await _session_identity(request, db)
     keys = await ApiKeyService(db).list_for_user(identity.user)
     return {"items": [_key_json(k) for k in keys if k.revoked_at is None]}
 
@@ -39,7 +47,7 @@ class ApiKeyCreate(BaseModel):
 
 @router.post("/api-keys", status_code=201)
 async def create_api_key(body: ApiKeyCreate, request: Request, db: Db) -> dict:
-    identity = await identity_in_org(request, db)
+    identity = await _session_identity(request, db)
     user = identity.user
     name = body.name.strip()
     if not name or len(name) > 255:
@@ -68,7 +76,7 @@ async def create_api_key(body: ApiKeyCreate, request: Request, db: Db) -> dict:
 
 @router.delete("/api-keys/{key_id}", status_code=204)
 async def revoke_api_key(key_id: str, request: Request, db: Db) -> Response:
-    identity = await identity_in_org(request, db)
+    identity = await _session_identity(request, db)
     result = await db.execute(
         select(ApiKey).where(ApiKey.id == key_id, ApiKey.user_id == identity.user.id)
     )

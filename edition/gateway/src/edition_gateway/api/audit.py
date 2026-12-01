@@ -1,5 +1,6 @@
 """Org audit log and the org's default LLM settings."""
 
+import logging
 from datetime import datetime
 from typing import Annotated
 
@@ -13,6 +14,8 @@ from ..rbac.deps import require
 from ..rbac.identity import RequestIdentity
 from ..rbac.permissions import OrgPermission
 from .common import DEFAULT_LIMIT, PREFIX, Db, Limit, audit, decode_cursor, encode_cursor
+
+log = logging.getLogger("edition.api")
 
 router = APIRouter(prefix=PREFIX)
 
@@ -125,5 +128,8 @@ async def put_llm_default(
     result = _llm_json(row)
     # Commit before the hook so it sees the new settings.
     await db.commit()
-    await gateway.on_llm_default_changed(org_id)
+    try:
+        await gateway.on_llm_default_changed(org_id)
+    except Exception:
+        log.exception("on_llm_default_changed failed for org %s", org_id)
     return result

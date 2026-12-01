@@ -3,7 +3,18 @@
 import pytest
 from sqlalchemy import select
 
-from edition_gateway.db.models import AuditEvent, Org, OrgLlmSettings
+from edition_gateway.db.models import (
+    ApiKey,
+    AuditEvent,
+    Conversation,
+    Invitation,
+    Org,
+    OrgLlmSettings,
+    OrgMember,
+    Session,
+    Workspace,
+)
+from edition_gateway.identity.api_keys import ApiKeyService
 from edition_gateway.identity.orgs import OrgService
 from edition_gateway.identity.sessions import SessionService
 from edition_gateway.identity.users import UserService
@@ -202,13 +213,27 @@ async def test_patch_org_rejects_unknown_or_non_boolean_settings(client, world, 
     assert r.status_code == 422
 
 
-async def test_delete_org_cascades(client, db, world):
+async def test_delete_org_cascades(client, db, settings, world):
     org_id = world.org.id
     await client.put(
         org_url(world, "/llm-default"),
         json={"provider": "openai", "model": "m", "api_key": "sk-1"},
         headers=world.h_owner,
     )
+    await client.post(
+        org_url(world, "/invitations"), json={"email": "n@x.com"}, headers=world.h_owner
+    )
+    await client.post(
+        f"{V1}/api-keys", json={"name": "k", "org_id": org_id}, headers=world.h_member
+    )
+    ws = Workspace(user_id=world.member.id, org_id=org_id)
+    db.add(ws)
+    await db.flush()
+    db.add(Conversation(workspace_id=ws.id, id="c1", user_id=world.member.id, org_id=org_id))
+    await db.commit()
+    session_id = (
+        await db.execute(select(Session.id).where(Session.user_id == world.member.id))
+    ).scalar_one()
     denied = await client.delete(org_url(world), headers=world.h_admin)
 
     r = await client.delete(org_url(world), headers=world.h_owner)
@@ -216,8 +241,19 @@ async def test_delete_org_cascades(client, db, world):
     assert denied.status_code == 403
     assert r.status_code == 204
     db.expire_all()
-    assert (await db.execute(select(Org).where(Org.id == org_id))).first() is None
-    assert (await db.execute(select(OrgLlmSettings))).first() is None
+    for model, column in (
+        (Org, Org.id),
+        (OrgLlmSettings, OrgLlmSettings.org_id),
+        (OrgMember, OrgMember.org_id),
+        (Invitation, Invitation.org_id),
+        (ApiKey, ApiKey.org_id),
+        (Workspace, Workspace.org_id),
+        (Conversation, Conversation.org_id),
+    ):
+        assert (await db.execute(select(model).where(column == org_id))).first() is None, model
+    assert (
+        await db.execute(select(Session.active_org_id).where(Session.id == session_id))
+    ).scalar_one() is None
     assert "org.deleted" in await audit_actions(db)
 
 
@@ -656,6 +692,7 @@ async def test_cross_org_permission_is_scoped_to_route_org(
     r = await client.request(method, V1 + path, json=body, headers=headers)
 
     assert r.status_code == 403, r.text
+    assert r.json()["detail"].startswith("Missing permission")
 
 
 async def test_cross_org_read_routes_also_scoped(client, db, settings):
@@ -671,6 +708,7 @@ async def test_cross_org_read_routes_also_scoped(client, db, settings):
     for suffix in ("/audit", "/llm-default", "/invitations"):
         r = await client.get(f"{V1}/orgs/{org_b.id}{suffix}", headers=headers)
         assert r.status_code == 403, suffix
+        assert r.json()["detail"].startswith("Missing permission")
 
 
 async def test_writes_need_csrf_headers(client, world):
@@ -679,3 +717,108 @@ async def test_writes_need_csrf_headers(client, world):
     r = await client.patch(org_url(world), json={"name": "x"}, headers=headers)
 
     assert r.status_code == 403
+
+
+async def bound_key(db, user, org):
+    _, raw = await ApiKeyService(db).create(user, "bound", org_id=org.id)
+    await db.commit()
+    return {"Authorization": f"Bearer {raw}"}
+
+
+async def test_bound_key_cannot_manage_api_keys(client, db, world):
+    other = await OrgService(db).create("Other", world.member)
+    mine, _ = await ApiKeyService(db).create(world.member, "mine")
+    await db.commit()
+    headers = await bound_key(db, world.member, world.org)
+
+    unbound = await client.post(f"{V1}/api-keys", json={"name": "x"}, headers=headers)
+    elsewhere = await client.post(
+        f"{V1}/api-keys", json={"name": "x", "org_id": other.id}, headers=headers
+    )
+    revoke = await client.delete(f"{V1}/api-keys/{mine.id}", headers=headers)
+    listed = await client.get(f"{V1}/api-keys", headers=headers)
+
+    assert [r.status_code for r in (unbound, elsewhere, revoke, listed)] == [403] * 4
+    assert unbound.json() == {"detail": "API keys cannot manage API keys"}
+
+
+async def test_bound_key_sees_only_its_org(client, db, world):
+    other = await OrgService(db).create("Other", world.member)
+    await db.commit()
+    headers = await bound_key(db, world.member, world.org)
+
+    orgs = (await client.get(f"{V1}/orgs", headers=headers)).json()["items"]
+    me = (await client.get(f"{V1}/me", headers=headers)).json()
+
+    assert [o["id"] for o in orgs] == [world.org.id]
+    assert [o["id"] for o in me["orgs"]] == [world.org.id]
+    assert other.id not in str(me)
+
+
+async def test_bound_admin_key_cannot_use_instance_routes(client, db, world):
+    headers = await bound_key(db, world.root, world.org)
+    unbound = {"Authorization": "Bearer " + (await ApiKeyService(db).create(world.root, "u"))[1]}
+    await db.commit()
+
+    create = await client.post(f"{V1}/orgs", json={"name": "N"}, headers=headers)
+    status = await client.post(
+        f"{V1}/admin/orgs/{world.org.id}/status", json={"status": "suspended"}, headers=headers
+    )
+    allowed = await client.post(f"{V1}/orgs", json={"name": "N"}, headers=unbound)
+
+    assert create.status_code == 403 and status.status_code == 403
+    assert allowed.status_code == 201
+
+
+async def test_admin_status_ignores_org_header(client, world):
+    url = f"{V1}/admin/orgs/{world.org.id}/status"
+    headers = {**world.h_root, "X-Org-Id": world.org.id}
+    await client.post(url, json={"status": "suspended"}, headers=headers)
+
+    restored = await client.post(url, json={"status": "active"}, headers=headers)
+
+    assert restored.status_code == 200 and restored.json()["status"] == "active"
+
+
+async def test_non_admin_cannot_set_org_status(client, world):
+    r = await client.post(
+        f"{V1}/admin/orgs/{world.org.id}/status",
+        json={"status": "suspended"},
+        headers=world.h_owner,
+    )
+
+    assert r.status_code == 403
+
+
+async def test_reinvite_cannot_replace_owner_invitation_without_manage_owners(client, world):
+    created = await client.post(
+        org_url(world, "/invitations"),
+        json={"email": "n@x.com", "role": "owner"},
+        headers=world.h_owner,
+    )
+
+    r = await client.post(
+        org_url(world, "/invitations"),
+        json={"email": "n@x.com", "role": "member"},
+        headers=world.h_admin,
+    )
+
+    assert r.status_code == 403
+    listed = (await client.get(org_url(world, "/invitations"), headers=world.h_admin)).json()[
+        "items"
+    ]
+    assert [i["id"] for i in listed] == [created.json()["id"]]
+
+
+async def test_llm_default_hook_failure_still_returns_result(client, public_app, world):
+    async def hook(org_id):
+        raise RuntimeError("boom")
+
+    public_app.state.gateway.on_llm_default_changed = hook
+
+    r = await client.put(
+        org_url(world, "/llm-default"), json={"provider": "p", "model": "m"}, headers=world.h_admin
+    )
+
+    assert r.status_code == 200
+    assert r.json()["model"] == "m"

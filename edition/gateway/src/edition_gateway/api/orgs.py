@@ -33,7 +33,7 @@ from .common import (
     audit,
     decode_cursor,
     encode_cursor,
-    identity_in_org,
+    instance_identity,
     org_json,
 )
 
@@ -61,7 +61,7 @@ async def _org(db: AsyncSession, org_id: str) -> Org:
 
 @router.get("/orgs")
 async def list_orgs(request: Request, db: Db) -> dict:
-    identity = await identity_in_org(request, db)
+    identity = await instance_identity(request, db, allow_bound_key=True)
     query = (
         select(Org, OrgMember.role)
         .outerjoin(
@@ -70,7 +70,10 @@ async def list_orgs(request: Request, db: Db) -> dict:
         )
         .order_by(Org.created_at, Org.slug)
     )
-    if not identity.user.is_instance_admin:
+    bound = identity.api_key.org_id if identity.api_key else None
+    if bound is not None:
+        query = query.where(Org.id == bound)
+    if not identity.user.is_instance_admin or bound is not None:
         query = query.where(OrgMember.status == "active")
     rows = (await db.execute(query)).all()
     return {
@@ -87,7 +90,7 @@ class OrgCreate(BaseModel):
 
 @router.post("/orgs", status_code=201)
 async def create_org(body: OrgCreate, request: Request, db: Db) -> dict:
-    identity = await identity_in_org(request, db)
+    identity = await instance_identity(request, db)
     if not identity.user.is_instance_admin:
         raise HTTPException(403, "Instance admin required")
     name = body.name.strip()
@@ -197,8 +200,8 @@ class OrgStatusBody(BaseModel):
 async def set_org_status(org_id: str, body: OrgStatusBody, request: Request, db: Db) -> dict:
     # Deliberately not ``require``: that fails closed inside a suspended org, and this route
     # must be able to bring one back. The check is the instance-admin flag itself, and the
-    # identity is resolved without binding to the path's org.
-    identity = await identity_in_org(request, db)
+    # identity selects no org (headers and session org are ignored).
+    identity = await instance_identity(request, db)
     if not identity.user.is_instance_admin:
         raise HTTPException(403, "Instance admin required")
     org = await _org(db, org_id)
@@ -413,6 +416,8 @@ async def create_invitation(
     service = InvitationService(db)
     for open_invitation in await service.list_open(org.id):
         if open_invitation.email == email:
+            if open_invitation.role == "owner":
+                _owner_guard(identity)
             await service.revoke(open_invitation)
             await audit(
                 db,

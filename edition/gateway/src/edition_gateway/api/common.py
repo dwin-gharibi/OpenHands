@@ -26,15 +26,33 @@ Limit = Annotated[int, Query(ge=1, le=MAX_LIMIT)]
 async def identity_in_org(
     request: Request, db: AsyncSession, org_id: str | None = None
 ) -> RequestIdentity:
-    """The caller's identity resolved in ``org_id`` (None: the session's own org), whatever the
-    route's path parameters say. For routes that act on no org, or deliberately not through
-    ``require`` (the instance-admin status route). 401 without a credential; CSRF enforced."""
+    """The caller's identity resolved in ``org_id`` (None: the session's own org, ``X-Org-Id``
+    or the default), whatever the route's path parameters say. For routes that need the
+    caller's current org (``/me``) or name the target org in the body. 401 without a
+    credential; CSRF enforced."""
     identity = await resolve_identity(
         request, db, request.app.state.gateway.settings, org_id=org_id
     )
     if identity is None:
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, NOT_AUTHENTICATED)
     enforce_csrf_json(request, identity)
+    return identity
+
+
+async def instance_identity(
+    request: Request, db: AsyncSession, *, allow_bound_key: bool = False
+) -> RequestIdentity:
+    """The caller, authenticated but bound to no org: ``X-Org-Id`` and the session's org are
+    ignored, so it works while the caller's org is suspended. Org-bound API keys get 403
+    unless ``allow_bound_key``. 401 without a credential; CSRF enforced."""
+    identity = await resolve_identity(
+        request, db, request.app.state.gateway.settings, select_org=False
+    )
+    if identity is None:
+        raise HTTPException(status.HTTP_401_UNAUTHORIZED, NOT_AUTHENTICATED)
+    enforce_csrf_json(request, identity)
+    if not allow_bound_key and identity.api_key is not None and identity.api_key.org_id:
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "API key is bound to an organization")
     return identity
 
 
