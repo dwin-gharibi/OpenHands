@@ -7,13 +7,12 @@ from ..db.models import Session, User
 from ..security.tokens import hash_token, new_token, tokens_equal
 from . import clock
 
-SESSION_ABSOLUTE_TTL = timedelta(days=30)
-SESSION_IDLE_TTL = timedelta(days=7)
-
 
 class SessionService:
-    def __init__(self, db: AsyncSession) -> None:
+    def __init__(self, db: AsyncSession, ttl_s: int, idle_s: int) -> None:
         self.db = db
+        self.ttl = timedelta(seconds=ttl_s)
+        self.idle = timedelta(seconds=idle_s)
 
     async def create(
         self, user: User, active_org_id: str | None, user_agent: str | None
@@ -24,7 +23,7 @@ class SessionService:
             user_id=user.id,
             token_hash=hash_token(raw),
             active_org_id=active_org_id,
-            expires_at=now + SESSION_ABSOLUTE_TTL,
+            expires_at=now + self.ttl,
             last_seen_at=now,
             user_agent=(user_agent or None) and user_agent[:512],
         )
@@ -44,7 +43,7 @@ class SessionService:
             return None
         if clock.as_utc(session.expires_at) <= now:
             return None
-        if clock.as_utc(session.last_seen_at) + SESSION_IDLE_TTL <= now:
+        if clock.as_utc(session.last_seen_at) + self.idle <= now:
             return None
         user = await self.db.get(User, session.user_id)
         if user is None or user.status != "active":

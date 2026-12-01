@@ -13,6 +13,10 @@ class LastOwnerError(Exception):
     """The change would leave the org without an active owner."""
 
 
+class AlreadyMemberError(Exception):
+    """The user is already a member; use set_role / set_member_status to change them."""
+
+
 def slugify(name: str) -> str:
     slug = re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-")
     return slug or "org"
@@ -57,14 +61,16 @@ class OrgService:
         self, org: Org, user: User, role: str, managed_by_sso: bool = False
     ) -> OrgMember:
         _check_role(role)
-        member = await self.membership(org.id, user.id)
-        if member is None:
-            member = OrgMember(org_id=org.id, user_id=user.id, role=role, status="active")
-            self.db.add(member)
-        else:
-            member.role = role
-            member.status = "active"
-        member.managed_by_sso = managed_by_sso
+        if await self.membership(org.id, user.id) is not None:
+            raise AlreadyMemberError(user.id)
+        member = OrgMember(
+            org_id=org.id,
+            user_id=user.id,
+            role=role,
+            status="active",
+            managed_by_sso=managed_by_sso,
+        )
+        self.db.add(member)
         await self.db.flush()
         return member
 

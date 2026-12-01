@@ -11,7 +11,7 @@ from edition_gateway.identity.invitations import (
     InvitationError,
     InvitationService,
 )
-from edition_gateway.identity.orgs import LastOwnerError, OrgService
+from edition_gateway.identity.orgs import AlreadyMemberError, LastOwnerError, OrgService
 from edition_gateway.identity.sessions import SessionService
 from edition_gateway.identity.users import DuplicateEmailError, UserService, normalize_email
 
@@ -92,7 +92,6 @@ async def test_last_owner_guard_remove_and_demote(db):
     await orgs.set_role(org, o1, "admin")
     with pytest.raises(LastOwnerError):
         await orgs.remove_member(org, o2)
-    # a suspended owner does not count as an active owner
     with pytest.raises(ValueError):
         await orgs.set_role(org, o1, "superuser")
     await orgs.remove_member(org, o1)
@@ -165,8 +164,12 @@ async def test_api_key_user_wide_and_org_bound_expiry_revocation(db, now):
     assert await keys.authenticate(raw_s) is None
 
 
-async def test_session_idle_and_absolute_expiry(db, now):
-    users, orgs, sessions = UserService(db), OrgService(db), SessionService(db)
+async def test_session_idle_and_absolute_expiry(db, now, settings):
+    users, orgs, sessions = (
+        UserService(db),
+        OrgService(db),
+        SessionService(db, settings.session_ttl_s, settings.session_idle_s),
+    )
     u = await users.create("u@x.com")
     org = await orgs.create("Org", u)
     s, raw = await sessions.create(u, None, "pytest")
@@ -174,17 +177,18 @@ async def test_session_idle_and_absolute_expiry(db, now):
 
     # sliding: activity within the idle window keeps the session alive past the idle TTL
     for _ in range(4):
-        now(days=2)
+        now(hours=20)  # < 1 day idle each time
         assert await sessions.authenticate(raw) is not None
-    now(days=8)  # idle > 7 days
+    now(days=1, minutes=1)  # idle > 1 day
     assert await sessions.authenticate(raw) is None
 
     s2, raw2 = await sessions.create(u, org.id, None)
-    for _ in range(16):  # stay active, but cross the 30-day absolute limit
-        now(days=2)
+    for _ in range(6):  # stay active (< 1 day idle), still within the 7-day absolute limit
+        now(hours=23)
+        assert await sessions.authenticate(raw2) is not None
+    for _ in range(3):  # crossing 7 days absolute ends it despite activity
+        now(hours=23)
         got = await sessions.authenticate(raw2)
-        if got is None:
-            break
     assert got is None
 
     s3, raw3 = await sessions.create(u, None, None)
@@ -252,3 +256,49 @@ async def test_conversation_pk_is_workspace_scoped(db):
     await db.flush()
     assert await db.get(Conversation, (w1.id, "c1")) is not None
     assert (await db.get(Conversation, (w2.id, "c1"))).title == "b"
+
+
+async def test_add_member_existing_is_rejected_not_overwritten(db):
+    users, orgs = UserService(db), OrgService(db)
+    owner = await users.create("o@x.com")
+    org = await orgs.create("Org", owner)
+    with pytest.raises(AlreadyMemberError):
+        await orgs.add_member(org, owner, "member")
+    assert (await orgs.membership(org.id, owner.id)).role == "owner"
+
+
+async def test_suspended_owner_does_not_count_as_active(db):
+    users, orgs = UserService(db), OrgService(db)
+    a, b = await users.create("a@x.com"), await users.create("b@x.com")
+    org = await orgs.create("Org", a)
+    await orgs.add_member(org, b, "owner")
+    await orgs.set_member_status(org, b, "suspended")
+    assert await orgs.count_active_owners(org.id) == 1
+    with pytest.raises(LastOwnerError):
+        await orgs.set_role(org, a, "admin")
+    with pytest.raises(LastOwnerError):
+        await orgs.remove_member(org, a)
+    with pytest.raises(LastOwnerError):
+        await orgs.set_member_status(org, a, "suspended")
+
+
+async def test_migration_matches_models(tmp_path):
+    from alembic.autogenerate import compare_metadata
+    from alembic.migration import MigrationContext
+    from sqlalchemy.ext.asyncio import create_async_engine
+
+    from edition_gateway.db import models  # noqa: F401
+    from edition_gateway.db.base import Base
+    from edition_gateway.db.migrate import run_migrations_async
+
+    url = f"sqlite+aiosqlite:///{tmp_path / 'drift.db'}"
+    await run_migrations_async(url)
+    engine = create_async_engine(url)
+    try:
+        async with engine.connect() as conn:
+            diff = await conn.run_sync(
+                lambda sc: compare_metadata(MigrationContext.configure(sc), Base.metadata)
+            )
+    finally:
+        await engine.dispose()
+    assert diff == []
