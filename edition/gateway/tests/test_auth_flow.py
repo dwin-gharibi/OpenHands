@@ -167,6 +167,20 @@ async def test_login_page(client, settings):
     assert 'name="password"' not in (await client.get("/login")).text
 
 
+@pytest.fixture(autouse=True)
+def _whoami_route(public_app):
+    from typing import Annotated
+
+    from fastapi import Depends
+
+    from edition_gateway.rbac.deps import current_identity
+
+    async def whoami(identity: Annotated[object, Depends(current_identity)]) -> dict:
+        return {"ok": True}
+
+    public_app.add_api_route("/t/whoami", whoami)
+
+
 async def test_logout_revokes_and_clears_site_data(client, db):
     await make_user(db)
     raw = await login_cookie(client)
@@ -186,8 +200,8 @@ async def test_logout_revokes_and_clears_site_data(client, db):
     assert session.revoked_at is not None
     events = (await db.execute(select(AuditEvent.action))).scalars().all()
     assert "auth.logout" in events
-    me = await client.get("/healthz", headers=cookie(raw))
-    assert me.status_code == 200
+    me = await client.get("/t/whoami", headers={"Cookie": f"openhands_auth={raw}"})
+    assert me.status_code == 401
 
 
 async def test_logout_json_returns_204_and_needs_origin(client, db):
@@ -448,3 +462,86 @@ async def test_invite_cannot_reset_password_of_existing_account(client, db):
 
     assert r.status_code == 401
     assert not await UserService(db).authenticate_password("alice@x.com", "attacker-chosen-pw")
+
+
+async def test_login_runs_one_password_verify_on_every_failure_path(client, db, monkeypatch):
+    from edition_gateway.api import auth as auth_module
+
+    await make_user(db)
+    suspended = await UserService(db).create("sus@x.com", password=PASSWORD)
+    await UserService(db).set_status(suspended, "suspended")
+    await UserService(db).create("nopw@x.com")
+    await db.commit()
+    calls = []
+    real = auth_module.verify_password
+    monkeypatch.setattr(auth_module, "verify_password", lambda p, h: calls.append(h) or real(p, h))
+
+    for email, password in (
+        ("nobody@x.com", PASSWORD),
+        ("sus@x.com", PASSWORD),
+        ("nopw@x.com", PASSWORD),
+        ("alice@x.com", "wrong password!!"),
+    ):
+        calls.clear()
+        r = await client.post(LOGIN, json={"email": email, "password": password}, headers=ORIGIN)
+        assert r.status_code == 401
+        assert len(calls) == 1, email
+
+
+async def test_other_orgs_invite_cannot_set_bootstrap_admin_password(client, db, settings, caplog):
+    settings.bootstrap_admin_email = "admin@example.com"
+    with caplog.at_level(logging.INFO):
+        await bootstrap(db, settings, logging.getLogger("edition.bootstrap"))
+        await db.commit()
+    admin = await UserService(db).get_by_email("admin@example.com")
+    mallory = await UserService(db).create("mallory@x.com", password=PASSWORD)
+    org_b = await OrgService(db).create("B", mallory)
+    _, raw = await InvitationService(db).create(org_b, "admin@example.com", "member", mallory)
+    await db.commit()
+
+    page = await client.get(f"/invite/{raw}")
+    r = await client.post(
+        ACCEPT, json={"token": raw, "password": "attacker-chosen-pw"}, headers=ORIGIN
+    )
+
+    assert "Set your password" not in page.text
+    assert r.status_code == 401
+    await db.refresh(admin)
+    assert admin.password_hash is None
+    assert await OrgService(db).membership(org_b.id, admin.id) is None
+
+
+async def test_bootstrap_reissues_setup_link_only_when_none_is_open(db, settings, caplog):
+    from datetime import timedelta
+
+    from edition_gateway.db.models import Invitation
+    from edition_gateway.identity import clock
+
+    settings.bootstrap_admin_email = "admin@example.com"
+    log = logging.getLogger("edition.bootstrap")
+
+    async def run() -> int:
+        caplog.clear()
+        with caplog.at_level(logging.INFO, logger="edition.bootstrap"):
+            await bootstrap(db, settings, log)
+            await db.commit()
+        return caplog.text.count("Edition setup link:")
+
+    assert await run() == 1
+    assert await run() == 0  # a valid link exists: no duplicates across restarts
+    first = (await db.execute(select(Invitation))).scalar_one()
+    first.expires_at = clock.utcnow() - timedelta(days=1)
+    await db.commit()
+    assert await run() == 1  # expired: a fresh link
+    assert await run() == 0
+    assert len(await InvitationService(db).list_open(first.org_id)) == 1
+
+
+async def test_bootstrap_does_not_reissue_once_admin_has_signed_in(db, settings, caplog):
+    settings.bootstrap_admin_email = "admin@example.com"
+    settings.bootstrap_admin_password = SecretStr("a-long-admin-password")
+    await bootstrap(db, settings, logging.getLogger("edition.bootstrap"))
+    await db.commit()
+    with caplog.at_level(logging.INFO):
+        await bootstrap(db, settings, logging.getLogger("edition.bootstrap"))
+    assert "setup link" not in caplog.text

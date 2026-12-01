@@ -12,6 +12,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from ..db.models import Invitation, Org
 from ..db.session import get_db
 from ..identity.invitations import InvitationService
+from ..identity.orgs import OrgService
 from ..identity.users import UserService
 from ..rbac.deps import optional_identity
 from ..rbac.identity import RequestIdentity
@@ -103,7 +104,14 @@ async def invite_mode(
         return "new"
     if identity is not None and identity.user.id == user.id:
         return "confirm"
-    if user.password_hash is None and user.last_login_at is None:
+    # Only the setup invitation (created by bootstrap, no inviter) for a never-used passwordless
+    # account that already belongs to the org may set a password without signing in.
+    if (
+        invitation.invited_by is None
+        and user.password_hash is None
+        and user.last_login_at is None
+        and await OrgService(db).membership(invitation.org_id, user.id) is not None
+    ):
         return "set_password"
     return "sign_in"
 

@@ -118,11 +118,14 @@ async def login(request: Request, db: Annotated[AsyncSession, Depends(get_db)]) 
         raise HTTPException(403, "Password sign-in is disabled")
 
     email, password = _text(body, "email"), _text(body, "password")
-    user = None
-    if email and password and len(password) <= MAX_PASSWORD_LENGTH:
-        user = await UserService(db).authenticate_password(email, password)
-        if user is None and (await UserService(db).get_by_email(email)) is None:
-            verify_password(password, _DUMMY_HASH)
+    # Exactly one argon2 verify on every path (unknown, suspended, passwordless, wrong password)
+    # so response time reveals nothing about the account.
+    found = await UserService(db).get_by_email(email) if email else None
+    usable = found is not None and found.status == "active" and bool(found.password_hash)
+    stored = found.password_hash if usable and found is not None else None
+    candidate = password if password and len(password) <= MAX_PASSWORD_LENGTH else ""
+    verified = verify_password(candidate, stored or _DUMMY_HASH)
+    user = found if usable and verified and password else None
     if user is None:
         # One answer for unknown email, wrong password and suspended person; never logged.
         if form and "text/html" in request.headers.get("accept", ""):
