@@ -1,578 +1,483 @@
-# Multi-user edition of OpenHands: design
+# Multi-user, team-based edition of OpenHands: design
 
-Status: draft for review · 2026-12-01
+Status: approved direction (per-person workspaces behind a gateway) · 2026-12-01
 
 ## 1. Intent
 
-Self-host OpenHands for a whole organization, using only OpenHands' free (MIT)
-code plus new code written for this edition. People sign in with the company's
-identity provider. They work in organizations and teams with roles. LLM spend is
-capped per org, per team and per person. They can start agents from Telegram,
-Zulip, Slack, GitLab and Jira. Sandboxes are isolated from each other and from
-the platform.
+Self-host OpenHands for a whole company, using only OpenHands' free (MIT) code plus
+new MIT code written for this edition:
+
+- People sign in with the company identity provider (SSO).
+- They work in **organizations** and **teams**, with role-based access (RBAC) at both
+  levels.
+- Every person has a separate, isolated workspace and separate chats, and can share
+  chats with people, teams or the whole org.
+- LLM access runs through org-provided keys (including OpenRouter), with spend capped
+  per org, team and person.
+- Bots on Telegram, Zulip, Slack, GitLab and Jira start work for the person who asked.
+- Everything works end to end, and an end-to-end suite running on the real stack
+  proves it.
 
 The edition lives in this fork (`dwin-gharibi/OpenHands`):
 
-- Canvas changes are committed directly.
-- Changes to the other OpenHands repos are kept as patch files, pinned to exact
-  upstream commits.
-- One command fetches, patches, builds and runs the whole stack.
+| Part | What it contains |
+|---|---|
+| `edition/gateway/` | A new Python service: identity, SSO, RBAC, teams, workspaces, proxy, LLM gateway, budgets, sharing, bots, admin API |
+| `src/` (Canvas) | Admin screens and edition-only UI, shown only when the gateway is present |
+| `edition/compose`, `edition/helm`, `edition/install.sh` | Packaging |
+| `edition/e2e/` | The end-to-end suite |
+
+OpenHands' Agent Server, automation service and extensions run **unmodified**, from
+their official releases.
 
 ## 2. Goals, non-goals, anti-goals
 
 **Goals**
 
-1. Accounts and orgs: users, organizations, memberships, roles
-   (owner/admin/member), invitations, API keys, sessions.
-2. SSO: OIDC and SAML, working with Okta, Microsoft Entra, Google Workspace and
-   Keycloak. Just-in-time provisioning, email-domain → org mapping and IdP
-   group → role mapping. Password login stays available for bootstrap and small
-   installs.
-3. Bring your own LLM key: org-level provider keys, encrypted at rest and never
-   sent into sandboxes.
-4. Budgets per org, per team and per user (org default plus per-user
-   overrides), checked before every LLM call. Spend is recorded per call.
-5. Teams inside an org: membership, team budgets, sharing conversations with a
-   team.
-6. Bots: Telegram, Zulip, Slack, GitLab and Jira can start agent conversations,
-   receive the results, and continue the conversation on follow-up messages.
-7. Sandbox isolation: every sandbox has an owner, containers are hardened, and
-   sandboxes are separated from each other and from platform services, on
-   Docker and on Kubernetes.
-8. Admin UI in Agent Canvas, plus Canvas keeps working as the user-facing app.
-9. Packaging: Docker Compose and an installer for one server, and a Helm chart
-   for Kubernetes.
-10. Tests: unit tests per repo and an end-to-end suite that runs the full stack
-    in a container.
+1. Users and organizations. Org roles: `owner`, `admin`, `member`.
+2. Teams inside each organization:
+   - team roles: `team_admin`, `member`;
+   - team-based access to models, budgets, shared chats, shared secrets and bots.
+3. SSO with OIDC and SAML (Okta, Microsoft Entra, Google Workspace, Keycloak):
+   - just-in-time accounts;
+   - email domain → org;
+   - IdP groups → org role and team memberships, re-applied at every sign-in.
+4. Password sign-in for the first admin and for small installs. Invitations. Personal
+   API keys.
+5. Per-person separation: one workspace (the official Agent Server plus the automations
+   stack) per person per org, isolated from every other workspace and from platform
+   services.
+6. Sharing: chats are private by default. They can be shared read-only with a person, a
+   team, the org, or (if allowed) a public link.
+7. LLM gateway:
+   - org provider keys (OpenRouter, OpenAI, Anthropic, Azure, any litellm provider),
+     never placed inside workspaces;
+   - which models each team may use;
+   - budgets per org, team and person, checked before every LLM call;
+   - a spend ledger.
+8. Bots: Telegram, Zulip, Slack, GitLab and Jira mentions start or continue a chat in the
+   asking person's workspace, and the answer is posted back to the thread.
+9. Automations: each person's automations run in their workspace as them, with their
+   budget. Webhook-triggered automations get per-workspace public URLs.
+10. Admin screens in Agent Canvas for all of the above, plus an audit log.
+11. Docker Compose and an installer for one server, and a Helm chart for Kubernetes.
+12. End-to-end tests for every feature, on the real stack.
 
 **Non-goals**
 
 - No code, schemas, charts or text from `OpenHands/enterprise` or
-  `OpenHands/OpenHands-Cloud`; their license does not allow it. Compatibility
-  with Canvas comes only from Canvas's own MIT client code.
-- No payments, credits, Stripe or invoicing.
-- No hosted multi-region SaaS concerns: analytics, telemetry pipelines,
-  per-tenant databases.
-- No changes to the agent itself (software-agent-sdk) unless a phase proves one
-  is required.
+  `OpenHands/OpenHands-Cloud`, because their license forbids it.
+- No changes to the Agent Server, automation service or extensions. Upgrades are version
+  bumps.
+- No payments, credits or invoicing. No SCIM API in the first release: SSO group sync
+  covers provisioning.
 
-**Anti-goals** (would make this a failure even if it works)
+**Anti-goals** (failure even if it "works")
 
-- Breaking single-user OpenHands: multi-user mode is opt-in. Without it,
-  `openhands.app_server.app:app` behaves exactly as upstream.
-- A sandbox seeing a provider key, another user's data, or platform services.
-- Locking in one identity provider or one LLM vendor.
-- Changing the upstream repos so much that new OpenHands releases can no longer
-  be taken. Prefer upstream extension points over edits.
+- One person's agent able to read another person's files, chats, secrets or keys.
+- An org-paid LLM call that skips the budget check.
+- Normal single-user OpenHands (Canvas without the gateway) behaving any differently.
+- Lock-in to one identity provider or one LLM vendor.
 
 ## 3. Constraints
 
-- Code and dependencies: MIT or another permissive license. New dependency
-  versions must be at least 7 days old.
-- sandbox-server: Python 3.12/3.13, FastAPI, SQLAlchemy async, Alembic.
-  PostgreSQL in production, SQLite for development and tests. Configuration
-  comes from environment variables (`OH_*`).
-- Canvas: follow this repo's `AGENTS.md`:
+- Gateway: Python 3.12+, FastAPI, SQLAlchemy 2 (async), Alembic, PostgreSQL in production
+  and SQLite for development and tests. Libraries: authlib (OIDC), python3-saml + xmlsec
+  (SAML), litellm (LLM gateway), argon2-cffi, cryptography, docker (Docker SDK) and
+  kubernetes. All are permissive licenses, and every version is at least 7 days old.
+- Canvas changes follow `AGENTS.md`:
   - i18n in all locales;
   - named constants;
-  - `callCloudProxy` for Cloud calls;
   - TDD;
-  - lint, test, build and build:lib must pass.
-- Canvas must keep working unchanged against real OpenHands Cloud and
-  Enterprise backends. Every new screen is gated on a capability flag that only
-  this edition's server sets.
-- Nothing is pushed to OpenHands' repositories. The fork's branch holds the
-  Canvas changes, the patches and the edition tooling.
+  - `npm run lint`, `npm test`, `npm run build` and `npm run build:lib` pass;
+  - edition UI appears only when `GET /api/edition/v1/capabilities` answers.
+- Workspace image: the official `ghcr.io/openhands/agent-canvas:<version>` all-in-one
+  image (Agent Server + automation), pinned in `edition/versions.json`.
 
 ## 4. Approaches considered
 
-| | Approach | Trade-off | Verdict |
-|---|---|---|---|
-| A | Add a self-contained `openhands/multi_user` package to sandbox-server. It plugs into the server's existing extension points: `UserAuth`, settings and secrets stores, injectors, routers, lifespan, callback processors. Small, targeted core fixes go where per-user isolation is missing. Canvas gets admin screens. Bots live in the automation service and extensions. | Uses the APIs Canvas and the automation service already speak; one database; patches stay small and rebaseable. | **Chosen** |
-| B | Put a separate gateway service in front of an unmodified sandbox-server: it handles auth, orgs and budgets and proxies every API. | sandbox-server is single-user inside: settings and secrets are one file, and conversations and Docker sandboxes are not filtered by owner. The proxy would have to rewrite and filter every response. The server itself is still not safe for several users. | Rejected |
-| C | Assemble off-the-shelf services: Keycloak for login and roles, the LiteLLM proxy for keys and budgets. | Adds two more stateful services. LiteLLM's richer team and budget features sit under its separate enterprise license. Roles would still have to be mapped into OpenHands. | Partly: Keycloak is supported as one of the IdPs. The gateway uses the MIT `litellm` library in-process instead of the proxy. |
+| | Approach | Verdict |
+|---|---|---|
+| A | **Put users, orgs and SSO inside the Agent Server.** It is built for one person: one set of settings and secrets, and the agent runs on the server's own machine. Every feature area would need per-user separation, people's agents would still share one machine, and the patch would sit on the fastest-moving repo. | Rejected |
+| B | **Run one official Agent Server stack per person and put a new gateway in front.** The gateway does sign-in, SSO, RBAC, teams, routing, budgets, sharing and bots. Every Canvas feature works as in the official app, the upstream code is untouched, and isolation is strong. Cost: one container per active person. | **Chosen** |
+| C | **Add multi-user to sandbox-server.** It is community-supported, pinned to an old Agent Server (1.37 vs 1.65), and many Canvas features would need re-implementing for it. | Rejected |
 
 ## 5. Architecture
 
 ```text
-            browser ─┐            Telegram / Zulip / Slack / GitLab / Jira
-                     │                          │ webhooks
-               ┌─────▼──────────────────────────▼──────┐
-               │ reverse proxy (Caddy / Ingress)        │
-               └─┬───────────┬─────────────────┬────────┘
-     / (static)  │   /api, /login, /sso, /oauth │ /api/automation
-          ┌──────▼───┐  ┌────▼─────────────────┐ ┌▼──────────────────┐
-          │ Canvas   │  │ sandbox-server        │ │ automation service │
-          │ (locked, │  │  + openhands.multi_user│ │ (+ Telegram/Zulip) │
-          │  cookie) │  │  · auth, SSO, RBAC    │ └──────┬─────────────┘
-          └──────────┘  │  · orgs, teams        │        │ API key
-                        │  · budgets, gateway ◄─┼────────┘
-                        │  · sandbox control    │
-                        └───┬─────────┬─────────┘
-                    Postgres│         │ start / stop, per-sandbox network
-                            │   ┌─────▼──────────────┐   LLM calls (virtual key)
-                            │   │ agent-server        ├──► /api/llm-gateway ──► provider
-                            │   │ sandboxes (hardened)│        (BYO key, budget check)
-                            │   └────────────────────┘
+ browser (Canvas) ─┐   Telegram · Zulip · Slack · GitLab · Jira     IdP (OIDC / SAML)
+                   │                │ webhooks                          │
+            ┌──────▼────────────────▼───────────────────────────────────▼──────┐
+            │ edition gateway (FastAPI)                                         │
+            │  /login /sso /logout          sign-in, sessions, SSO              │
+            │  /api/edition/v1/*            orgs, teams, RBAC, admin, sharing,  │
+            │                               budgets, bots, audit, capabilities  │
+            │  /llm/v1/*                    LLM gateway (workspaces only)       │
+            │  /hooks/*                     bot webhooks                        │
+            │  /w/{workspace}/api/automation/v1/events/*   automation webhooks  │
+            │  /api/* /sockets/* /vscode/*  → proxy to the person's workspace   │
+            │  /  (Canvas static, edition build)                                │
+            └──────┬─────────────────────────────┬─────────────────────────────┘
+          Postgres │                             │ Docker / Kubernetes API
+                   │        ┌────────────────────▼─────────────────────┐
+                   │        │ workspace: person × org (official image) │  × N, one network each
+                   │        │  Agent Server :18000 · automation :18001 │
+                   │        │  ingress :8000 · volume ~/.openhands      │
+                   │        └────────────────────┬─────────────────────┘
+                   │                             │ LLM calls with a workspace key
+                   └──────────── LLM gateway ◄───┘ ──► OpenRouter / OpenAI / Anthropic …
 ```
 
-- One public host:
-  - Canvas is served at `/` and locked to the same origin, so it uses cookie
-    auth.
-  - The server answers `/api`, `/login`, `/sso`, `/oauth`.
-  - The automation service sits at `/api/automation`, which is the path Canvas
-    already uses.
-- Multi-user mode is switched on with:
-  - `OPENHANDS_CONFIG_CLS=openhands.multi_user.server_config.MultiUserServerConfig`
-  - `OH_*_KIND` injector overrides
-  - the entry point `openhands.multi_user.app:app`
-- Agents in sandboxes never get provider keys. Their LLM is
-  `litellm_proxy/<alias>` pointed at the gateway, with a per-conversation
-  virtual key.
+**Request flow for a signed-in person:**
 
-## 6. Multi-user core (sandbox-server)
+1. The gateway reads the `openhands_auth` session cookie (or a personal API key).
+2. It resolves the person and their active org.
+3. It ensures that person's workspace for that org is running.
+4. It forwards the request to the workspace's ingress, replacing any client credential
+   with the workspace's own session key.
 
-### 6.1 Identity and tenancy
+**How Canvas connects.** Canvas is served by the gateway with a placeholder key
+injected (`window.__AGENT_CANVAS_SESSION_API_KEY__`). Canvas therefore treats the
+same origin as its normal "local" backend, and core features need no Canvas changes.
+WebSocket auth frames are rewritten the same way as HTTP headers.
 
-- **Users:** a UUID, a unique lower-cased email, a display name, an
-  active/suspended status, and an `is_instance_admin` flag.
-- **Personal workspace:**
-  - Each user can have a personal org whose id equals the user id, which is
-    Canvas's rule for personal workspaces.
-  - Personal workspaces can be switched off (`OH_MU_PERSONAL_ORGS=false`).
-  - The org list always returns at least one org, because Canvas needs one.
-- **Active org for a request:**
-  1. The org bound to the API key. A request whose `X-Org-Id` names a
-     different org gets 403.
-  2. Otherwise `X-Org-Id`.
-  3. Otherwise the user's default org.
-  - A suspended org returns 403 `"Organization is suspended"`. A suspended
-    membership returns 403 `"User membership is suspended"`. Both are the exact
-    strings Canvas recognises.
-- **Owner semantics:** a real user never resolves to `user_id=None`. Upstream
-  treats `None` as "admin, see everything".
+**Multiple orgs.** A person who belongs to more than one org has one workspace per org.
+Switching org changes the session's active org and reloads Canvas.
 
-### 6.2 Data isolation fixes
+## 6. Identity, RBAC and teams
 
-Today almost nothing is per user.
+**Data:**
 
-| Data | Fix |
-|---|---|
-| Conversations | Store and filter by owner and org. Map the existing `conversation_metadata.user_id` column and add `org_id`. Fix `_to_info` so it no longer drops the owner. The sandbox webhook must preserve `public`, owner and org. |
-| Settings and secrets | Database-backed stores per (user, org). Secrets are encrypted at rest; today they sit in one plaintext file. |
-| Docker / Kubernetes sandboxes | Label each with owner and org. Search, get and session-key lookups are filtered for non-admin callers. The process backend is refused in multi-user mode. |
-| Pending messages, events, start tasks | Ownership is checked through the owning conversation. |
-| Upstream bugs found | `process_result_param` should be `process_result_value`: encrypted columns never decrypt. The cost-events table has no migration. |
+- `user`
+- `org`
+- `org_member` (role, status)
+- `team`
+- `team_member` (role)
+- `invitation`
+- `api_key`
+- `session`
+- `sso_provider`
+- `identity_link` (SSO subject; chat or git account)
+- `audit_event`
 
-### 6.3 Roles and permissions
-
-Org roles are `owner`, `admin` and `member`, the names Canvas checks. Instance
-administrators (`is_instance_admin`) manage SSO and can see every org.
+**Org permissions** (stable string names, also exposed to Canvas):
 
 | Permission | owner | admin | member |
 |---|---|---|---|
-| `view_org_settings` | ✓ | ✓ | ✓ |
-| `edit_org_settings` (LLM profiles, provider keys, org settings) | ✓ | ✓ | |
-| `view_members` | ✓ | ✓ | ✓ |
-| `manage_members` (invite, remove, change role up to admin) | ✓ | ✓ | |
-| `manage_owners` (grant or revoke owner, transfer ownership) | ✓ | | |
-| `view_teams` | ✓ | ✓ | ✓ |
-| `manage_teams` | ✓ | ✓ | |
-| `view_org_usage` | ✓ | ✓ | |
-| `manage_budgets` | ✓ | ✓ | |
-| `view_automations` | ✓ | ✓ | ✓ |
-| `manage_automations` | ✓ | ✓ | |
-| `manage_bots` | ✓ | ✓ | |
-| `delete_org` | ✓ | | |
-| `manage_super_admins` | instance admins only | | |
+| `org.view` | ✓ | ✓ | ✓ |
+| `org.edit` (name, policies: sharing, public links, personal LLM keys, bots) | ✓ | ✓ | |
+| `org.delete` | ✓ | | |
+| `members.view` | ✓ | ✓ | ✓ |
+| `members.manage` (invite, remove, set role ≤ admin, suspend) | ✓ | ✓ | |
+| `members.manage_owners` | ✓ | | |
+| `teams.view` | ✓ | ✓ | ✓ |
+| `teams.manage` (create, delete, any team's members) | ✓ | ✓ | |
+| `llm.view_models` | ✓ | ✓ | ✓ |
+| `llm.manage` (provider keys, model catalog, team access) | ✓ | ✓ | |
+| `budgets.view_org` | ✓ | ✓ | |
+| `budgets.manage` | ✓ | ✓ | |
+| `sso.manage` | ✓ | | |
+| `bots.manage` | ✓ | ✓ | |
+| `audit.view` | ✓ | ✓ | |
+| `workspaces.manage` (stop or restart anyone's workspace) | ✓ | ✓ | |
 
-- Team maintainers can manage their own team's members.
-- Members can manage their own automations; Canvas already lets an owner manage
-  what they own.
+**Team permissions:**
 
-### 6.4 Authentication
-
-- **Sessions:**
-  - An opaque random token in an `HttpOnly`, `SameSite=Lax` cookie. The cookie
-    is `Secure` behind HTTPS.
-  - Only the token's SHA-256 hash is stored.
-  - Sessions have an idle timeout and an absolute timeout, and logout revokes
-    them.
-  - Cookie-authenticated writes must carry an allowed `Origin`.
-- **API keys:**
-  - Format `ohk_<id>_<secret>`; only the hash is stored.
-  - Optional expiry.
-  - Bound to one org, or user-wide (`/api/keys/current` returns `org_id: null`
-    for user-wide keys).
-- **Device flow (RFC 8628):**
-  - `/oauth/device/authorize` and `/oauth/device/token`.
-  - The verification page is on the server, so Canvas can add the backend with
-    its existing "Add Cloud backend" flow.
-  - Canvas requires the verification URI to be HTTPS, so device flow needs TLS.
-    Local development uses manual API keys.
-- **Canvas cookie mode:**
-  - `POST /api/authenticate` returns 200 or 401.
-  - `/login?returnTo=` is a server-rendered page with SSO buttons and an
-    optional password form.
-  - `POST /api/analytics/events` returns 204.
-- **Bootstrap:**
-  - `OH_MU_BOOTSTRAP_ADMIN_EMAIL` creates the first instance admin and the
-    first org.
-  - The admin's initial password comes from `OH_MU_BOOTSTRAP_ADMIN_PASSWORD`,
-    or a one-time setup link printed in the logs.
-- **CORS:** in multi-user mode the allow-list must be explicit (Canvas origins).
-  Upstream allows any origin with credentials when the list is empty.
-
-### 6.5 Separate chats per user, and sharing
-
-- **Private by default.** Every conversation belongs to the person who started
-  it, inside the org it was started in. Nobody else sees it unless it is
-  shared:
-  - not other members;
-  - not admins either. Instance admins can see it only through an audited
-    admin view.
-- **Sharing is read-only.** People it is shared with:
-  - see the chat live, including events, files changed and the final result;
-  - cannot send messages, spend the owner's budget or touch the owner's
-    sandbox;
-  - can start their own copy ("continue in my own chat"). The copy is a new
-    conversation owned and paid for by them.
-- **Who it can be shared with:**
-  - **A specific person** in the same org.
-  - **A team** (phase 4).
-  - **The whole org.** This is Canvas's existing "Share with Org users"
-    toggle (`PATCH {public: true}`) and its "Shared" tab.
-  - **A public link** for people outside the org. Off by default. An org admin
-    must enable it.
-- **Rules:**
-  - Only the owner, or an org admin, can share or unshare.
-  - Sharing stops working if the owner leaves the org. Their shared chats
-    become read-only for admins only.
-  - Org admins can turn sharing off for the org.
-- **API.** The Canvas endpoints `/api/shared-conversations`,
-  `/api/shared-conversations/search` and `/api/shared-events/search`, plus:
-  - `GET|POST /api/v1/app-conversations/{id}/shares`
-  - `DELETE /api/v1/app-conversations/{id}/shares/{share_id}`
-- **Canvas.** Gets a "Share with…" dialog listing people and teams. The
-  existing org toggle keeps working.
-
-### 6.6 Canvas-compatible API (from Canvas's MIT client)
-
-These are served so the existing Canvas works with no changes:
-
-- `/api/organizations`, `/api/organizations/{id}/me`,
-  `/api/organizations/{id}/members/{userId}`, `/api/keys/current`.
-- `/api/organizations/{id}/budgets/me`.
-- `/api/organizations/{id}/provider-connections`,
-  `/api/organizations/{id}/profiles` (the org's LLM profiles).
-- `/api/shared-conversations[/search]`, `/api/shared-events/search`.
-- `/api/v1/web-client/config`, with `feature_flags.deployment_mode="self_hosted"`
-  and the edition's flags.
-- The existing V1 conversation, sandbox, settings, secrets, git and skills
-  routes, now isolated per user.
-
-New admin APIs:
-
-- members, invitations and roles;
-- teams;
-- budgets and usage;
-- SSO providers;
-- bot sources (these go through the automation service, §9).
-
-## 7. SSO
-
-**OIDC** (authlib, BSD):
-
-- Per-provider settings: issuer (discovery), client id, client secret
-  (encrypted), scopes, claim names for email, name and groups, allowed email
-  domains, target org, default role, group → role map, auto-provision on/off.
-- Flow: authorization code with PKCE. `state` and `nonce` are kept in a signed,
-  short-lived cookie. The ID token is validated (issuer, audience, expiry,
-  nonce, JWKS).
-- Identities are linked by `(provider, subject)`, so a changed email does not
-  create a duplicate user.
-
-**SAML** (python3-saml + xmlsec, both MIT):
-
-- Per-provider settings: IdP entity id, SSO URL, signing certificate (or
-  metadata XML), attribute names, NameID format.
-- The SP entity id and ACS URL are derived from the public URL. SP metadata is
-  served at `/sso/{id}/saml/metadata`.
-- Validation:
-  - signed assertions are required;
-  - audience, recipient, `NotBefore`/`NotOnOrAfter` and `InResponseTo` are
-    checked, the last against the request id in a signed cookie;
-  - assertion ids are stored to reject replays.
-
-**Provisioning on each login:**
-
-- Create the user if they don't exist (just-in-time), or refuse if
-  provisioning is off.
-- Update name and email.
-- Apply the group → role mapping to target-org membership. An explicit mapping
-  wins over manual changes only if the provider is set to "IdP is source of
-  truth".
-
-**Tests:** an in-process mock OIDC provider (RSA keys, discovery, JWKS, token
-endpoint) and SAML responses signed with a test key. The end-to-end suite
-optionally runs a real Keycloak container.
-
-## 8. LLM gateway, provider keys and budgets
-
-### 8.1 Provider keys and profiles
-
-- Org provider connections `{display_name, provider, api_key, base_url}` and
-  org LLM profiles `{name, model, provider_connection_id, ...}` use the
-  contracts Canvas already has.
-- Keys are encrypted at rest and never returned; only `api_key_set` is.
-
-### 8.2 Gateway (`/api/llm-gateway`)
-
-- **Routes:**
-  - `POST /chat/completions` and `/v1/chat/completions` (streaming SSE with a
-    final usage chunk);
-  - `POST /responses` and `/v1/responses` (stateless; streaming);
-  - `GET /v1/model/info` (capabilities for aliases).
-- **Auth:** `Authorization: Bearer <virtual key>`. The key is minted per
-  conversation and scoped to (user, org, team, conversation). Only its hash is
-  stored, and it is revoked when the conversation is deleted.
-- **Per call:**
-  1. Resolve alias → org profile → provider connection, and decrypt the key.
-  2. **Budget check:** user (override or org default), the user's billing team,
-     and the org, all for the current period.
-  3. Call the provider through `litellm` (`acompletion` / `aresponses`).
-  4. Compute the cost, write a spend row (user, team, org, conversation, model,
-     tokens, cost), and return `x-litellm-response-cost` so the agent's own
-     stats match the ledger.
-- **Budget denial:** HTTP 429 with body
-  `{"error":{"type":"budget_exceeded","code":"budget_exceeded","message":"budget_exceeded: Budget has been exceeded! …"}}`.
-  The agent does not retry or fall back on it.
-  - The message text follows the pattern Canvas's budget banner already
-    parses: `User=<id> in Team=<org>` for a user budget, `Team=<org>` for the
-    org budget.
-  - Team budgets use `OrgTeam=<team> in Team=<org>`. Canvas is extended to
-    understand it.
-
-### 8.3 Sandbox wiring
-
-The conversation service is subclassed so the agent's LLM settings are:
-
-- model `litellm_proxy/<alias>`;
-- base URL = the gateway URL as seen from sandboxes;
-- API key = the virtual key;
-- `model_canonical_name` = the real model, so capabilities are right.
-
-The same rewrite applies to LLM profiles seeded into the sandbox.
-Forwarding of `LLM_*` environment variables into sandboxes is turned off in
-multi-user mode.
-
-### 8.4 Budgets
-
-- **Scopes:**
-  - org monthly limit;
-  - org default per-user limit;
-  - per-user override;
-  - per-team limit.
-- **Settings:** a monthly reset day (UTC) and "limit reached" instructions.
-  Each scope can be on or off.
-- **Billing team:** each membership has an optional `billing_team_id`. Spend
-  rows record the team the call was charged to.
-- **API:**
-  - `GET/PUT` org budgets;
-  - user overrides;
-  - team budget;
-  - `budgets/me` (Canvas);
-  - usage aggregated by user, team, model and day.
-- Concurrent calls can overshoot a limit by at most the cost of the calls
-  already in flight. That is accepted and documented.
-
-## 9. Bots and automations
-
-What the free automation service does today:
-
-- It runs every job as the automation's owner, never as the person who sent a
-  message.
-- It never posts replies back to chat.
-- No catalog entry is an event-driven "mention → reply → follow-up" bot.
-
-OpenHands' own always-on chat bots are native integrations in its (closed)
-server. The edition follows that split.
-
-### 9.1 Chat and mention bots (native, in `openhands.multi_user.bots`)
-
-**Per-org bot installations:**
-
-| Platform | Credentials | How events arrive |
+| Permission | team_admin | member |
 |---|---|---|
-| Telegram | bot token, webhook secret | webhook with the `X-Telegram-Bot-Api-Secret-Token` header, or `getUpdates` long polling |
-| Zulip | site, bot email, API key, outgoing-webhook token | outgoing webhook with a body token, or the events API long polling |
+| `team.view` (members, team chats, team usage) | ✓ | ✓ |
+| `team.members.manage` | ✓ | |
+| `team.budget.view` | ✓ | ✓ |
+| `team.budget.set` (only below the org's team cap) | ✓ | |
+| `team.secrets.manage` | ✓ | |
+| `team.share` (share own chats with the team) | ✓ | ✓ |
+
+**Team-based access:**
+
+- **Models:** a model is available to everyone in the org, or only to listed teams.
+- **Budgets:** every person has a billing team (their first team, or one they choose).
+  Calls count against person, team and org.
+- **Chats:** shared with a team, a chat is visible read-only to its members.
+- **Shared secrets:** team secrets are pushed into members' workspaces as named secrets.
+  They are visible to those members' agents, which is the point.
+- **Bots:** an installation can be limited to listed teams.
+
+**Instance admins** (`is_instance_admin`): manage SSO providers and orgs, and can see
+everything through audited admin views.
+
+**SSO mapping:** each provider has rules of the form
+
+```text
+group "eng-platform" → org "Acme", role member, teams ["Platform"] (team role member)
+group "eng-leads"    → teams ["Platform"] as team_admin
+```
+
+- Rules are applied at every sign-in.
+- Memberships created by SSO are marked as managed. Admins edit them in the IdP.
+  Manual memberships are left alone.
+
+## 7. Workspaces (per-person separation)
+
+- **What a workspace is:** one per (person, org). It runs the official image with:
+  - `LOCAL_BACKEND_API_KEY` set to a random per-workspace session key, kept only in
+    the gateway (encrypted);
+  - `AUTOMATION_BASE_URL` set to `<public>/w/<workspace_id>`;
+  - Agent Server webhooks pointed at the gateway's internal endpoint, with a
+    per-workspace token, for chat ownership, bot replies and activity;
+  - a volume for `~/.openhands` and the workspace files.
+- **Lifecycle:**
+  - created on first use;
+  - started on demand, with a "starting your workspace" page;
+  - stopped after `idle_minutes` with no requests and no running chats;
+  - kept running while scheduled automations exist (configurable);
+  - admins can stop, restart or reset a workspace.
+- **LLM setup:** at start and whenever the org's model catalog changes, the gateway
+  upserts LLM profiles in the workspace through the Agent Server's profiles API.
+  - The model is `litellm_proxy/<alias>`.
+  - The base URL is the gateway `/llm`.
+  - The key is the workspace's LLM key.
+  - The org's default model becomes the active profile.
+- **Docker hardening:**
+  - `cap_drop=ALL` with a minimal `cap_add`, verified against the image;
+  - `no-new-privileges`, unless the org allows `sudo`;
+  - pids, memory and CPU limits; `ulimit core=0`;
+  - no `docker.sock`, no host mounts;
+  - optional gVisor runtime.
+- **Docker networks:** each workspace gets its own bridge network, carved from a
+  configurable private range.
+  - Only the gateway joins it, as alias `gateway`.
+  - Workspaces cannot reach each other, Postgres or anything but the internet and the
+    gateway.
+  - No ports are published.
+- **Kubernetes:** one StatefulSet per workspace (0 or 1 replicas) with a PVC, a
+  restricted `securityContext`, and a NetworkPolicy:
+  - ingress only from the gateway;
+  - egress to DNS, the gateway and the internet, except private and metadata ranges.
+
+## 8. Gateway proxy
+
+- **Routes:** `/api/*` (except `/api/edition/*`), `/sockets/*` and `/vscode/*` are
+  forwarded to the active workspace. HTTP, SSE and WebSocket are all supported.
+- **Credentials:**
+  - Client `X-Session-API-Key`, `Authorization` and cookies are removed.
+  - The workspace session key is added.
+  - The first WebSocket auth frame is rewritten.
+- **Writes:** cookie-authenticated writes need a same-origin `Origin` and the
+  `X-Session-API-Key` header, so cross-site requests are blocked.
+- **Org policy without personal LLM keys:** writes that would set an LLM
+  `base_url`/`api_key` outside the gateway are refused with 403 and an explanation.
+  The affected routes are profiles, settings, provider connections, and
+  conversation-start or `switch_llm` bodies.
+- **Shared chats:** when a request names a conversation the person does not own, the
+  gateway checks the share grants. If one allows it, read-only requests (GET and
+  WebSocket receive) are forwarded to the owner's workspace; writes get 403.
+
+## 9. LLM gateway, OpenRouter, budgets
+
+**Provider connections** are per org:
+
+- provider (`openrouter`, `openai`, `anthropic`, `azure`, `bedrock`, any litellm
+  provider);
+- API key (encrypted) and base URL.
+
+**Model catalog** entries are per org:
+
+- alias, provider connection, upstream model (e.g. `openrouter/anthropic/claude-sonnet-4.5`);
+- optional price override;
+- capabilities (context window, vision);
+- which teams may use it.
+
+For OpenRouter, the catalog can import models and prices from OpenRouter's model list.
+
+**Routes:**
+
+- `POST /llm/v1/chat/completions` (streaming SSE with a usage chunk);
+- `POST /llm/v1/responses`;
+- `GET /llm/v1/model/info`;
+- the unprefixed forms of the same paths.
+
+The key is per workspace, so it maps to (person, org).
+
+**Every call:**
+
+1. Resolve the alias and check team access.
+2. Check budgets for the current period: the person (their override, or the org
+   default), their billing team, and the org.
+3. Call the provider through `litellm`.
+4. Record the cost. Order of preference:
+   - the provider-reported cost (OpenRouter `usage.cost`);
+   - otherwise the catalog price;
+   - otherwise the litellm price map.
+5. Write a ledger row and return `x-litellm-response-cost`.
+
+**Denial:**
+
+- HTTP 429 with body
+  `{"error":{"type":"budget_exceeded","code":"budget_exceeded","message":"budget_exceeded: Budget has been exceeded! <scope>"}}`.
+- The agent stops without retrying. The message names the scope.
+- `<scope>` follows Canvas's existing banner pattern (`User=… in Team=<org>`,
+  `Team=<org>`), plus `OrgTeam=<team> in Team=<org>` for team budgets.
+
+**Budgets:**
+
+- monthly reset day (UTC);
+- org limit, default per-person limit, per-person overrides, team limits, with
+  `team_admin`s allowed to lower their own team's limit;
+- "limit reached" instructions;
+- alerts at 80/90/100 % shown in Canvas.
+
+## 10. Sharing
+
+**Grants:**
+
+- `(conversation, owner workspace, scope ∈ {user, team, org, public}, target)`;
+- created by the owner, or by an org admin;
+- they lapse if the owner leaves the org;
+- org policies can disable sharing or public links.
+
+**Read-only view:**
+
+- The viewer sees the chat live (messages, events, file changes) through the gateway's
+  read-only proxy into the owner's workspace.
+- "Continue in my own chat" starts a chat in the viewer's own workspace, seeded with
+  the shared chat's summary.
+
+**Canvas:** a "Share…" dialog (people, teams, org, link), a "Shared with me" list, and a
+read-only banner.
+
+## 11. Bots
+
+**Installations** are per org, limited to teams if wanted. Credentials are encrypted in
+the gateway, never in workspaces.
+
+| Platform | Credentials | Inbound |
+|---|---|---|
+| Telegram | bot token, webhook secret | webhook `X-Telegram-Bot-Api-Secret-Token`, or `getUpdates` polling |
+| Zulip | site, bot email, API key, outgoing-webhook token | outgoing webhook (token in body), or events API polling |
 | Slack | bot token, signing secret, optional app token | Events API with the `v0` signature, or Socket Mode |
-| GitLab | base URL, bot token, webhook secret | note (comment) webhooks with `X-Gitlab-Token` or GitLab 19 signing |
-| Jira Cloud | site, API token, webhook secret | `comment_created` webhooks with the `X-Hub-Signature` HMAC |
+| GitLab | URL, bot token, webhook secret | note webhooks with `X-Gitlab-Token` or GitLab 19 signing; replies as notes |
+| Jira Cloud | site, email, API token, webhook secret | `comment_created` webhooks with an HMAC signature; replies as comments |
 
-- Credentials are encrypted and stay on the server, never in sandboxes.
-- The polling and socket modes need no public URL.
-
-**Identity linking:** someone who isn't linked yet and messages the bot gets a
-one-time link. They open it while signed in and confirm. The server records
-`(installation, external user id) → (user, org)`. GitLab and Jira can also link
-automatically by verified email if the admin allows it.
+**Identity linking:** an unknown sender gets a one-time link. They open it while signed
+in and confirm. GitLab and Jira can also link by verified email if the admin allows it.
 
 **Flow:**
 
-1. The server verifies the webhook and deduplicates it by delivery id.
-2. It ignores the bot's own messages and checks the platform's admission rules:
-   the allowed chats, streams, channels or projects.
-3. It maps the sender to a linked member of the org.
-4. A thread key (chat + thread, stream + topic, channel + `thread_ts`,
-   project + issue/MR, issue key) maps to a conversation. The first message
-   starts a conversation as that member; later ones are sent into it.
-5. A callback processor posts a short acknowledgement at once, then the
-   agent's final answer to the same thread. Long answers are split to fit the
-   platform's limits.
-6. Runs are the member's own: their budget, their permissions, their separate
-   chat. The chat appears in their Canvas list, tagged with the platform.
-7. The bot answers in-thread with a clear message when:
-   - the sender is not linked;
-   - the org has hit its budget;
-   - bots are disabled for the org.
+1. Verify the request and deduplicate it.
+2. Check the admission rules: allowed chats, streams, channels and projects, and team
+   limits.
+3. Map the sender to a person.
+4. Map the thread to a chat in that person's workspace: start a new chat
+   (Agent Server API) or send into the existing one.
+5. Acknowledge at once.
+6. When the agent finishes, the gateway receives the workspace webhook and posts the
+   final answer, split to fit the platform's limits.
 
-**Admin UI (Canvas):** Bots pages for adding an installation, testing the
-connection, seeing the webhook URL and secret once, choosing allowed
-channels/chats, listing linked people, and an activity log.
+**Clear in-thread messages** when:
 
-### 9.2 Automations
+- the sender is not linked;
+- a budget is exceeded;
+- the bot is not allowed for the sender's team.
 
-The automation service runs unchanged in multi-user ("cloud") mode against the
-edition server. The server implements the calls it makes:
+## 12. Automations
 
-- **`GET /api/v1/users/me`:**
-  - `{id, org_id, email, role, permissions, llm_profiles}`;
-  - Bearer key, the `openhands_auth` cookie, or `X-Org-Id`;
-  - the sandbox session key with `expose_secrets=true` for in-sandbox runners.
-- **Service endpoints** authenticated with `X-Service-API-Key`:
-  - `POST /api/service/users/{user}/orgs/{org}/api-keys` (per-run, org-scoped);
-  - `GET .../membership`;
-  - `secret-lookups` and `factories/{id}/deleted`, which answer 404 or 204
-    until needed.
-- **The conversation, sandbox, settings, secrets and events routes**, isolated
-  per user. These are the ones catalog bundles call, plus
-  `/api/agent-profiles` and `POST /api/v1/mcp/servers/{name}/call-tool`.
-- **Additions in the automation service (patch):**
-  - a `header_token` verifier for Telegram;
-  - a `zulip_token` body-token verifier, which redacts the token before
-    storing the event;
-  - a `zulip_message` acknowledgement;
-  - so Telegram and Zulip messages can trigger automations as custom webhook
-    sources, the same way Teams does.
-- **Additions in extensions (patch):**
-  - `integrations/catalog/telegram.json` and `zulip.json`;
-  - `skills/telegram` and `skills/zulip` (send messages);
-  - automation templates: a Telegram/Zulip notifier for any automation result.
-- **Routing:** `/api/automation/*` on the public host goes to the automation
-  service, which is where Canvas already calls it.
+- Each workspace runs the official automation service in local mode, so a person's
+  automations run in their workspace, as them, on their budget.
+- The gateway routes `/api/automation/*` like the rest of the API.
+- Public webhook deliveries reach `/w/<workspace_id>/api/automation/v1/events/...`
+  without a session. The automation service checks the signature itself.
+- Workspaces with enabled schedules stay running, so cron automations fire.
 
-## 10. Sandbox isolation
+## 13. Canvas (this fork)
 
-- **Ownership:** §6.2.
-- **Docker hardening** (configurable; secure defaults in multi-user mode):
-  - `cap_drop=ALL`, `no-new-privileges`;
-  - pids, memory and CPU limits, `ulimit core=0`;
-  - `IN_DOCKER=true`;
-  - published ports bound to `127.0.0.1` only;
-  - optional gVisor (`runsc`) runtime;
-  - an optional read-only root filesystem with tmpfs.
-  - OpenHands' own Docker runner already uses the same flags for this image.
-  - Trade-off: `sudo` inside the sandbox stops working. That is the default;
-    `OH_MU_SANDBOX_ALLOW_SUDO=true` turns it back on.
-- **Network isolation:**
-  - Each sandbox gets its own bridge network, carved from a configurable
-    private range.
-  - Only the server joins those networks.
-  - Sandboxes cannot reach each other, Postgres, the automation service or
-    other platform containers. They can reach the internet and the server's API
-    (webhooks, gateway).
-- **Environment:** only allow-listed variables reach sandboxes. Dangerous
-  mounts such as `docker.sock` are refused.
-- **Kubernetes:**
-  - SandboxTemplate with `runAsNonRoot`, `allowPrivilegeEscalation: false`,
-    drop all capabilities, seccomp `RuntimeDefault`, no service-account token,
-    CPU/memory/ephemeral-storage limits, optional `runtimeClassName: gvisor`.
-  - A NetworkPolicy with ingress only from the server/router, and egress denied
-    to private and metadata ranges except DNS and the gateway.
-  - A dedicated namespace.
+The edition UI is lazy-loaded and appears only when the gateway answers
+`GET /api/edition/v1/capabilities`. Its parts:
 
-## 11. Canvas (this fork)
+- org switcher and "my teams";
+- Organization settings: name, policies;
+- Members & invitations: roles, suspend;
+- Teams: members, team admins, budget, models, secrets;
+- SSO providers: OIDC and SAML forms, group → team mapping, test sign-in;
+- Models & keys: provider connections incl. OpenRouter import, catalog, team access;
+- Budgets: org, default, overrides, teams;
+- Usage dashboard;
+- Your budget;
+- Bots: installations, linked people, activity;
+- Workspaces: status, stop or restart;
+- Audit log;
+- the Share dialog, "Shared with me", the read-only banner;
+- the team-budget banner text.
 
-- Capability flags in `/api/v1/web-client/config` `feature_flags`, for example
-  `enable_multi_user_admin`, `enable_teams`, `enable_budgets`, `enable_sso`,
-  `enable_bots`. They are mapped in `fetchCloudIntegrationsConfig`.
-- Admin screens under Settings, shown only with the flag and the permission:
-  - Members & invitations
-  - Teams
-  - Budgets (organization / default per user / user overrides / teams)
-  - Your budget
-  - Usage
-  - SSO providers (instance admin)
-  - Bots
-- Provider keys and org LLM profiles reuse Canvas's existing screens.
-- Locked-to-host mode gets an allow-list of settings pages instead of the single
-  Application page.
-- The budget banner learns the team scope.
+## 14. Packaging
 
-## 12. Packaging (`edition/`)
+- `edition/versions.json` pins:
+  - the official images (agent-canvas, agent-server);
+  - the gateway's Python dependencies, through `uv.lock`.
+- `edition/compose/docker-compose.yml` runs Postgres and the gateway, which has the
+  Docker socket and creates workspace containers and networks. An optional Keycloak
+  profile is included for trying SSO.
+- `edition/install.sh`:
+  - checks Docker;
+  - generates secrets into `.env`;
+  - builds the gateway image (including the edition Canvas build);
+  - starts the stack;
+  - prints the URL and the first-admin setup link.
+- `edition/helm/openhands-edition`: the gateway Deployment, a ServiceAccount with RBAC
+  for the workspace namespace, Postgres (bundled or external), Ingress, a workspace
+  StatefulSet template, NetworkPolicies and Pod Security labels.
+  - Checked with `helm lint` and `helm template`. With time allowing, also installed
+    into `kind`.
 
-- `versions.json` pins upstream commits. Patches live under `patches/<repo>/`,
-  produced by `git format-patch`.
-- `scripts/build.sh` fetches each pinned commit, applies the patches, then
-  builds the images:
-  - server (sandbox-server + multi_user);
-  - automation;
-  - Canvas, built with the patched `@openhands/extensions`.
-- `compose/` holds `docker-compose.yml` with Postgres, server, automation,
-  Canvas and Caddy, and an optional Keycloak profile for trying SSO.
-- `install.sh` checks prerequisites, generates secrets into `.env`, starts the
-  stack, and prints the URL and the admin setup link.
-- `helm/`: a chart with server, automation and Canvas Deployments,
-  Postgres (bundled or external), Secrets, Ingress, sandbox RBAC,
-  SandboxTemplate/WarmPool and NetworkPolicies. Tested with
-  `helm lint`/`helm template`.
-- `e2e/`: starts the stack and checks sign-in, roles, teams, budgets (through
-  the gateway against a fake LLM), bots (against fake Telegram, Zulip, Slack,
-  GitLab and Jira APIs), and sandbox isolation on real Docker. Playwright
-  covers the admin screens.
+## 15. End-to-end testing
 
-## 13. Phases
+`edition/e2e/` starts the real stack in Docker:
 
-Each phase is usable on its own. A phase is done only when all three hold:
+- Postgres;
+- the gateway;
+- real workspaces from the official image;
+- a scripted OpenAI-compatible test LLM that also fakes OpenRouter;
+- Keycloak;
+- stand-in Telegram, Zulip, Slack, GitLab and Jira APIs.
 
-- its unit tests are green;
-- its Canvas screens ship with it;
-- its end-to-end tests pass on the real stack: Postgres, the server, the
-  automation service, the built Canvas in a real browser, Docker sandboxes
-  running the real agent server, a scripted test LLM, and Keycloak for SSO.
-  Bots are tested against faithful stand-in Telegram, Zulip, Slack, GitLab and
-  Jira APIs.
+It then drives the system:
 
-1. Multi-user core: accounts, orgs, roles, API keys, sessions, device flow,
-   separate chats per user, sharing, the Canvas-compatible API, and the calls
-   the automation service needs.
-2. Runnable stack and end-to-end harness: Compose, Caddy, Canvas locked to the
-   host (cookie sign-in), the scripted LLM, the Playwright suite, the first
-   admin screens (members, invitations, API keys).
-3. SSO: OIDC and SAML, with Keycloak in the end-to-end suite.
-4. Provider keys, LLM gateway, budgets, usage, plus their screens.
-5. Teams: team budgets and team sharing, plus their screens.
-6. Sandbox isolation: hardening, per-sandbox networks, Kubernetes policies,
-   with end-to-end proof that sandboxes cannot reach each other or the platform.
-7. Bots: Telegram, Zulip, Slack, GitLab, Jira (native), plus automation
-   sources and extensions entries, plus Bots screens.
-8. Kubernetes: Helm chart, installer script, docs.
-9. Final full-suite run, documentation, and export of patches to the fork.
+- over HTTP with pytest;
+- in a real browser with Playwright.
 
-## 14. Left to the builder
+It covers every goal in §2. Each phase adds its scenarios and must pass before the next
+phase starts.
 
-- Exact column types and index names, and pagination limits (follow existing
-  patterns).
-- Wording of server-rendered pages: login, invitation, device verification.
-- Default resource limits; they can be overridden by configuration.
+## 16. Phases
+
+1. **Gateway core:**
+   - users, orgs, org roles, sessions, password sign-in, first-admin bootstrap,
+     invitations, API keys, audit log;
+   - Docker workspaces and the proxy, with separate chats per person;
+   - Canvas served by the gateway, plus the capabilities endpoint, org switcher,
+     Members screen;
+   - E2E: two people sign in, each gets their own workspace, and each sees only their
+     own chats.
+2. **Teams and RBAC:** teams, team roles, permission checks everywhere, the Teams screen.
+   E2E for team-scoped access.
+3. **SSO:** OIDC and SAML, group → org role and team mapping, the SSO screen.
+   E2E with Keycloak (OIDC and SAML).
+4. **LLM gateway:**
+   - provider keys incl. OpenRouter, model catalog with team access;
+   - budgets (org, team, person), usage, banners, screens;
+   - personal-key policy;
+   - E2E in which a budget stops an agent.
+5. **Sharing:** people, team, org, public link; read-only view; "continue in my own chat".
+   E2E.
+6. **Isolation hardening:** container flags, per-workspace networks, idle lifecycle.
+   E2E proving workspaces cannot reach each other or Postgres.
+7. **Bots:** Telegram, Zulip, Slack, GitLab, Jira, identity linking, the Bots screen.
+   E2E against stand-in APIs.
+8. **Automations end to end:** schedules and webhook routes per workspace. E2E.
+9. **Kubernetes and packaging:** Helm chart (Kubernetes workspace driver), installer,
+   docs, final full run, push.
+
+## 17. Left to the builder
+
+- Column types, index names, pagination sizes.
+- Wording of the sign-in, link and "starting workspace" pages.
+- Default resource limits and the idle timeout (both configurable).
