@@ -32,6 +32,7 @@ from starlette.requests import cookie_parser
 from ..db.models import ApiKey, Org, OrgMember, Session, User
 from ..identity.api_keys import ApiKeyService
 from ..identity.sessions import SessionService
+from ..security.tokens import hash_token
 from ..settings import EditionSettings
 from .permissions import NO_PERMISSIONS, OrgPermission, permissions_for
 
@@ -106,20 +107,27 @@ async def resolve_identity(
     )
 
 
+MAX_LOGOUT_COOKIES = 5
+
+
 async def revoke_session_cookie(
     request: HTTPConnection, db: AsyncSession, settings: EditionSettings
 ) -> list[Session]:
     """Revoke every session the request's ``openhands_auth`` cookies name; return them.
 
-    For sign-out. It does not resolve the caller, so it works for a suspended person and when a
-    planted duplicate cookie leaves the request without a session. Unknown or expired tokens are
-    skipped.
+    For sign-out. It does not resolve the caller, so it works for a suspended person, for an
+    expired session, and when a planted duplicate cookie leaves the request without a session.
+    Sessions are found by token hash and revoked whatever their expiry; ``last_seen_at`` is not
+    touched. At most ``MAX_LOGOUT_COOKIES`` distinct values are read, the rest are ignored.
+    Unknown tokens and sessions that were already revoked are skipped.
     """
     sessions = SessionService(db, settings.session_ttl_s, settings.session_idle_s)
+    distinct = list(dict.fromkeys(raw for raw in _auth_cookie_values(request) if raw))
     revoked = []
-    for raw in _auth_cookie_values(request):
-        session = await sessions.authenticate(raw, allow_suspended_user=True) if raw else None
-        if session is not None:
+    for raw in distinct[:MAX_LOGOUT_COOKIES]:
+        result = await db.execute(select(Session).where(Session.token_hash == hash_token(raw)))
+        session = result.scalar_one_or_none()
+        if session is not None and session.revoked_at is None:
             await sessions.revoke(session)
             revoked.append(session)
     return revoked

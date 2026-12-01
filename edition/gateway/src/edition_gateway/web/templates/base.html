@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{% block title %}OpenHands{% endblock %}</title>
+<style>
+  body { font: 16px/1.5 system-ui, sans-serif; margin: 0; background: #f6f6f7; color: #1b1b1f; }
+  main { max-width: 24rem; margin: 10vh auto; padding: 2rem; background: #fff; border-radius: 8px;
+         box-shadow: 0 1px 4px rgba(0,0,0,.15); }
+  h1 { font-size: 1.4rem; margin-top: 0; }
+  label { display: block; margin: 1rem 0 .25rem; font-weight: 600; }
+  input { width: 100%; box-sizing: border-box; padding: .5rem; font: inherit;
+          border: 1px solid #aaa; border-radius: 4px; }
+  button { margin-top: 1.25rem; padding: .55rem 1.1rem; font: inherit; border: 0;
+           border-radius: 4px; background: #1b1b1f; color: #fff; cursor: pointer; }
+  .error { color: #b00020; }
+  .muted { color: #555; font-size: .9rem; }
+</style>
+</head>
+<body>
+<main>
+{% block body %}{% endblock %}
+</main>
+</body>
+</html>

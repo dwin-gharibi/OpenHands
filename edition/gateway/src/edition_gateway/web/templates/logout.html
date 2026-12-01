@@ -1,0 +1,9 @@
+{% extends "base.html" %}
+{% block title %}Sign out - OpenHands{% endblock %}
+{% block body %}
+<h1>Sign out?</h1>
+<form method="post" action="{{ action }}">
+  <button type="submit">Sign out</button>
+</form>
+<p class="muted"><a href="/">Cancel</a></p>
+{% endblock %}

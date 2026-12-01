@@ -1,0 +1,33 @@
+{% extends "base.html" %}
+{% block title %}Invitation - OpenHands{% endblock %}
+{% block body %}
+{% if mode == "error" %}
+<h1>Invitation</h1>
+<p class="error" role="alert">{{ error }}</p>
+<p class="muted"><a href="/login">Go to sign in</a></p>
+{% else %}
+<h1>{% if mode == "set_password" %}Set your password{% else %}Join {{ org_name }}{% endif %}</h1>
+<p class="muted">Invitation for {{ email }} as {{ role }} of {{ org_name }}.</p>
+{% if error %}<p class="error" role="alert">{{ error }}</p>{% endif %}
+{% if mode == "sign_in" %}
+<p>Sign in as {{ email }} first to accept this invitation.</p>
+<p><a href="{{ login_url }}">Sign in</a></p>
+{% elif mode in ("new", "set_password") and not allow_password %}
+<p class="muted">Password sign-up is disabled on this instance.</p>
+{% else %}
+<form method="post" action="/api/edition/v1/invitations/accept">
+  <input type="hidden" name="token" value="{{ token }}">
+  {% if mode in ("new", "set_password") %}
+  {% if mode == "new" %}
+  <label for="display_name">Name (optional)</label>
+  <input id="display_name" name="display_name" autocomplete="name">
+  {% endif %}
+  <label for="password">Password (at least 12 characters)</label>
+  <input id="password" name="password" type="password" autocomplete="new-password"
+         minlength="12" required>
+  {% endif %}
+  <button type="submit">{% if mode == "set_password" %}Set password{% else %}Accept invitation{% endif %}</button>
+</form>
+{% endif %}
+{% endif %}
+{% endblock %}

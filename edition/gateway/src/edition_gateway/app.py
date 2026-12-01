@@ -1,13 +1,17 @@
+import logging
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
+from .api import auth as auth_api
+from .bootstrap import bootstrap
 from .db.migrate import run_migrations_async
-from .db.session import create_engine, create_sessionmaker
+from .db.session import create_engine, create_sessionmaker, session_scope
 from .security.crypto import Crypto
 from .settings import EditionSettings, get_settings
+from .web import pages as web_pages
 
 
 class GatewayState:
@@ -57,6 +61,11 @@ def _create_app(
         await gateway.start()
         app.state.gateway = gateway
         try:
+            if listener == "public":
+                async with session_scope(gateway.sessionmaker) as db:
+                    await bootstrap(
+                        db, gateway.settings, logging.getLogger("edition.bootstrap"), gateway.crypto
+                    )
             yield
         finally:
             await gateway.stop()
@@ -66,6 +75,10 @@ def _create_app(
     @app.get("/healthz")
     async def healthz() -> dict:
         return {"ok": True, "listener": listener}
+
+    if listener == "public":
+        app.include_router(web_pages.router)
+        app.include_router(auth_api.router)
 
     return app
 
