@@ -1,16 +1,40 @@
+import os
+import uuid
+
 import httpx
 import pytest
+from sqlalchemy.engine import make_url
+from sqlalchemy.ext.asyncio import create_async_engine
 
 from edition_gateway.app import create_internal_app, create_public_app
 from edition_gateway.settings import EditionSettings
 
 
 @pytest.fixture
-def settings(tmp_path) -> EditionSettings:
+async def database_url(tmp_path):
+    """Isolated database per test: tmp SQLite, or a fresh database on EDITION_TEST_DATABASE_URL."""
+    base = os.environ.get("EDITION_TEST_DATABASE_URL")
+    if not base:
+        yield f"sqlite+aiosqlite:///{tmp_path / 'gateway.db'}"
+        return
+    name = f"edition_test_{uuid.uuid4().hex}"
+    admin = create_async_engine(base, isolation_level="AUTOCOMMIT")
+    async with admin.connect() as conn:
+        await conn.exec_driver_sql(f'CREATE DATABASE "{name}"')
+    try:
+        yield make_url(base).set(database=name).render_as_string(hide_password=False)
+    finally:
+        async with admin.connect() as conn:
+            await conn.exec_driver_sql(f'DROP DATABASE IF EXISTS "{name}" WITH (FORCE)')
+        await admin.dispose()
+
+
+@pytest.fixture
+def settings(database_url) -> EditionSettings:
     return EditionSettings(
         public_url="http://testserver",
         secret_key="BwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyAhIiMkJSY=",
-        database_url=f"sqlite+aiosqlite:///{tmp_path / 'gateway.db'}",
+        database_url=database_url,
     )
 
 
