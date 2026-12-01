@@ -1,52 +1,76 @@
-# Phase 1: Gateway core implementation plan
+# Phase 1: Gateway core implementation plan (v2, after fact-check)
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** A new gateway service lets people sign in, places them in organizations with roles, and gives each person (per org) their own workspace. The workspace is the official Agent Server and automation stack in its own container. The gateway serves Agent Canvas and routes each person's requests to their own workspace, and LLM calls go through the gateway with org keys. The phase ends when an end-to-end test shows two people, each in their own workspace, each seeing only their own chats.
+**Goal:**
 
-**Architecture:** `edition/gateway` is a FastAPI app with SQLAlchemy async, Alembic, and SQLite (dev/tests) or Postgres (prod). Each workspace runs the official `ghcr.io/openhands/agent-canvas` image, unmodified, created through the Docker SDK. The gateway strips client credentials and injects the workspace's session key on HTTP, SSE and WebSocket traffic. Canvas is served by the gateway with a placeholder session key injected, so it uses the same origin as a normal "local" backend.
+- A new gateway lets people sign in, places them in organizations with roles, and gives each person (per org) their own workspace.
+- A workspace is the official Agent Server and automation stack in its own container on its own network.
+- The gateway serves Agent Canvas and routes each person's traffic to their own workspace.
+- LLM calls go through the gateway with org keys that never enter workspaces.
+- Done when: the end-to-end test shows two people, each in their own workspace, each seeing only their own chats.
+
+**Architecture:**
+
+- `edition/gateway` is a FastAPI service. It exposes two listeners from one process:
+  - a **public** app: sign-in, the edition API, Canvas, the workspace proxy;
+  - an **internal** app, reachable only from workspace networks: the LLM gateway and the workspace webhooks.
+- Workspaces run the official `ghcr.io/openhands/agent-canvas:1.47.0` image, unmodified.
+- The proxy goes through the image's own ingress on `:8000`. It handles `/api/*` (including `/api/automation/*`), `/sockets/*`, `/server_info`, `/alive`, `/health` and `/ready`. The ingress appends `runtime_services` to `/server_info`.
+- `/vscode/*` goes straight to the editor on `:8001`.
+- The gateway strips client credentials and injects the workspace key.
 
 **Tech Stack:**
-- Python 3.13, FastAPI, Starlette WebSockets
-- SQLAlchemy 2 async (aiosqlite, asyncpg), Alembic
-- httpx, websockets, docker (Docker SDK), litellm
-- argon2-cffi, cryptography, jinja2
-- pytest + pytest-asyncio + respx
+
+- Python 3.13
+- FastAPI 0.165.0, uvicorn 0.54.0
+- SQLAlchemy 2.1.9 async (aiosqlite 0.22.1, asyncpg 0.32.0), Alembic 1.20.1
+- httpx 0.28.1, websockets 17.4, docker 7.2.0, litellm 1.108.3
+- argon2-cffi 25.1.0, cryptography 50.0.2, jinja2 3.1.6, python-multipart 0.0.34, pydantic-settings 2.16.3
+- Tests: pytest 9.2.0, pytest-asyncio 1.5.0; lint: ruff 0.17.6
 - Canvas: React/TS, Vitest, MSW, Playwright
 
-**Spec:** `edition/docs/design.md` (§5–§8, §13 phase-1 parts, §15, §16 phase 1).
+**Spec:** `edition/docs/design.md`. Fact-check corrections are recorded in `.superpowers/sdd/phase-1-gateway-core/progress.md`.
 
 ## Global Constraints
 
-- **No code, schemas or text from `OpenHands/enterprise` or `OpenHands/OpenHands-Cloud`.** Upstream contracts come only from MIT code:
-  - Canvas (`src/`);
-  - the official image's `docker/entrypoint.sh` and `scripts/static-server.mjs`;
-  - the Agent Server in `/home/user/refs/software-agent-sdk`.
-- **The Agent Server, automation service and image are not modified.** The workspace image is pinned in `edition/versions.json` as `ghcr.io/openhands/agent-canvas:1.47.0`.
-- **Python dependencies:** permissive licenses only, exact pins in `edition/gateway/pyproject.toml`, every version published at least 7 days ago (check PyPI `upload_time`), locked with `uv lock`.
-- **Settings:** env prefix `EDITION_`.
+- **Licensing:**
+  - No code, schemas or text from `OpenHands/enterprise` or `OpenHands/OpenHands-Cloud`.
+  - Upstream contracts come only from MIT code: Canvas `src/`, `docker/entrypoint.sh`, `scripts/static-server.mjs`, `tests/e2e/mock-llm/**` in this repo, and `/home/user/refs/software-agent-sdk`.
+- **Workspace image:**
+  - The official image runs **unmodified**. It is pinned in `edition/versions.json` (built from OpenHands commit `02f5e03`).
+  - Workspaces get `OH_SESSION_API_KEYS_0=<key>` **and** `LOCAL_BACKEND_API_KEY=<key>`. The 1.47.0 image ignores `LOCAL_BACKEND_API_KEY` alone (OpenHands/OpenHands#17763).
+  - Workspaces also get `DO_NOT_TRACK=1` and `VITE_DO_NOT_TRACK=1`.
+  - Phase 1 does **not** set `AUTOMATION_BASE_URL`.
+- **Python dependency pins** (exact, in `edition/gateway/pyproject.toml`): the versions in Tech Stack, plus pytest-timeout if needed. All are ≥ 7 days old and permissively licensed (checked 2026-12-01). `litellm` stays `==1.108.3`, inside the SDK's `>=1.108.3,<1.109`.
+- **Settings:**
+  - Env prefix `EDITION_`.
   - Required: `EDITION_PUBLIC_URL`, `EDITION_SECRET_KEY` (≥ 32 bytes, base64), `EDITION_DATABASE_URL`.
-  - The gateway refuses to start without them, except in tests.
-- **Tokens and keys:**
-  - Tokens (sessions, API keys, invitations, workspace session keys, workspace LLM keys) are stored only as SHA-256 hashes, compared in constant time. Where a value must be recovered (workspace session keys), it is stored Fernet-encrypted instead.
+- **Secrets at rest:**
+  - Tokens are stored as SHA-256 hashes, compared in constant time.
+  - Values that must be recovered (the workspace session key, the workspace LLM key, provider API keys) are Fernet-encrypted with a key derived by HKDF from `EDITION_SECRET_KEY`.
   - Passwords use argon2id.
-- **Cookie:** `openhands_auth`; `HttpOnly`; `SameSite=Lax`; `Secure` when `EDITION_PUBLIC_URL` is https.
+- **Cookie:** `openhands_auth`, `HttpOnly`, `SameSite=Lax`, `Secure` when the public URL is https.
 - **Exact strings:**
   - org roles `owner`, `admin`, `member`;
-  - the permission names from design §6;
-  - the injected placeholder key `edition-session`;
-  - the capabilities path `GET /api/edition/v1/capabilities`.
-- **Python checks:** `uv run pytest -q` and `uv run ruff check . && uv run ruff format --check .`, both in `edition/gateway`.
-- **Canvas checks:** `npm run lint`, `npm test`, `npm run build`, `npm run build:lib`, `node scripts/check-translation-completeness.cjs`.
-- **Commits:** one per task, with the session attribution lines. Push to `claude/stoic-edison-6w7cqy` at the end of the phase.
+  - permission names exactly as in design §6;
+  - placeholder key `edition-session`;
+  - capabilities `GET /api/edition/v1/capabilities`;
+  - internal listener paths `/llm/*` and `/internal/*`, never mounted on the public app.
+- **Python checks:** `cd edition/gateway && uv run pytest -q && uv run ruff check . && uv run ruff format --check .`
+- **Canvas checks:** `npm run lint`, `npm test`, `npm run build`, `npm run build:lib`, `node scripts/check-translation-completeness.cjs`. The 2 pre-existing `static-server.test.ts` MARS timeouts are known.
+- **Commits:** use `git commit -F <file>` with the attribution lines:
+  `Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>` and
+  `Claude-Session: https://claude.ai/code/session_01Ty1BmTX3Yw8wwCg5YeTVUa`.
+  Push to `claude/stoic-edison-6w7cqy` after Task 11.
 
 ## Review Focus
 
-1. **A WebSocket opened by person B naming person A's conversation id:** the gateway connects B only to B's own workspace, so the agent server there answers "not found". It never reaches A's workspace. Test: `test_ws_routes_only_to_callers_workspace` (Task 9).
-2. **The cookie session expires while Canvas is open:** API calls get 401 JSON, not an HTML login page, and a page load redirects to `/login?returnTo=…`. Tests: `test_expired_session_api_401_json` and `test_page_load_redirects_to_login` (Task 9).
-3. **Two requests start the same stopped workspace at the same time:** exactly one container is created, and both requests succeed. Test: `test_concurrent_ensure_running_single_container` (Task 7).
-4. **A workspace container is removed out of band:** the next request recreates it from its volume, and the chats are kept. Test: `test_missing_container_recreated_from_volume` (Task 7, real Docker).
-5. **Same email in different case or with whitespace:** one account. Test: `test_email_normalization_single_user` (Task 3).
+1. **Org key exfiltration through the request body.** An LLM request carrying `base_url`, `api_base`, `api_key`, `extra_headers` or `litellm_*` must not change where the org key is sent. Test: `test_body_cannot_redirect_upstream` (Task 8).
+2. **Person B opening a WebSocket for A's conversation id.** It reaches only B's workspace. Test: `test_ws_routes_only_to_callers_workspace` (Task 9).
+3. **Two concurrent starts of one workspace,** including a Docker name conflict. One container results. Test: `test_concurrent_ensure_running_single_container` (Task 7).
+4. **The container removed out of band.** It is recreated, and chats and project files survive. Test: `test_missing_container_recreated_from_volumes` (Task 7, real Docker).
+5. **A file written by the agent opened in the browser.** It cannot call `/api/edition/*` as the user. Test: `test_workspace_files_sandboxed` (Task 9).
 
 ---
 
@@ -54,122 +78,110 @@
 
 ```text
 edition/
-  versions.json                       pinned images and upstream versions
+  versions.json
+  .gitignore
   gateway/
     pyproject.toml  uv.lock  README.md  Dockerfile
     src/edition_gateway/
-      __init__.py
-      settings.py          EditionSettings
-      app.py               create_app(), module-level app
-      bootstrap.py         first admin + default org
+      __init__.py  __main__.py        python -m edition_gateway runs both listeners
+      settings.py                     EditionSettings
+      app.py                          create_public_app(), create_internal_app()
+      bootstrap.py
       db/  base.py models.py session.py migrate.py migrations/{env.py,versions/0001_core.py}
       security/  passwords.py tokens.py crypto.py
       identity/  users.py orgs.py invitations.py api_keys.py sessions.py audit.py
       rbac/  permissions.py identity.py deps.py csrf.py
-      workspaces/  driver.py docker_driver.py manager.py llm_setup.py
-      llm/  keys.py gateway.py
-      proxy/  http_proxy.py ws_proxy.py routes.py
+      workspaces/  driver.py docker_driver.py manager.py keys.py llm_setup.py idle.py
+      llm/  gateway.py allowlist.py
+      proxy/  http_proxy.py ws_proxy.py routes.py rules.py
       web/  canvas.py pages.py templates/{base,login,invite,starting}.html
-      api/  auth.py me.py orgs.py api_keys.py workspaces.py internal.py audit.py
-    tests/
-      conftest.py  fakes/{fake_driver.py,fake_workspace_app.py,fake_llm.py}
-      test_*.py (named per task)  integration/test_docker_real.py (marker: docker)
-  e2e/
-    docker-compose.e2e.yml  run.sh  pytest/  playwright/
-src/                                   Canvas edition UI (Task 10)
-  api/edition/edition-service.api.ts  hooks/query/use-edition-*.ts
-  components/features/edition/...      routes/edition-*.tsx
+      api/  auth.py me.py orgs.py api_keys.py workspace.py audit.py internal.py
+    tests/  conftest.py  servers.py (real-port fake upstreams)  test_*.py  integration/test_docker_real.py
+  e2e/  docker-compose.e2e.yml  run.sh  pytest/test_phase1_api.py  playwright.config.ts  playwright/phase1.e2e.ts
+.github/workflows/edition-gateway.yml
+src/ (Canvas edition UI, Task 10)
+tests/e2e/mock-llm/scripts/mock-llm-server.py (adds --host)
 ```
 
 ---
 
-### Task 1: Project skeleton, settings, database, migrations, app factory
+### Task 1: Project skeleton, settings, database, migrations, two listeners
 
 **Files:**
 - Create:
   - `edition/gateway/pyproject.toml`
-  - `src/edition_gateway/{__init__,settings,app}.py`
+  - `src/edition_gateway/{__init__,__main__,settings,app}.py`
   - `db/{base,session,migrate}.py`
   - `db/migrations/env.py`
   - `db/migrations/versions/0001_core.py` (empty; filled in Task 3)
   - `tests/conftest.py`
   - `tests/test_app_boot.py`
   - `edition/versions.json`
-  - `edition/.gitignore` (`.venv/`, `__pycache__/`, `*.db`, `e2e/.state/`)
+  - `edition/.gitignore`
 
 **Interfaces:**
-- Produces:
-  - `EditionSettings` (pydantic-settings, `env_prefix='EDITION_'`). Fields:
-    - `public_url: AnyHttpUrl`
-    - `secret_key: SecretStr`
-    - `database_url: str`
-    - `allowed_origins: list[str] = []`, which defaults to `[public_url origin]`
-    - `canvas_dir: Path | None`
-    - `workspace_image: str = 'ghcr.io/openhands/agent-canvas:1.47.0'`
-    - `workspace_idle_minutes: int = 60`
-    - `workspace_start_timeout_s: int = 180`
-    - `docker_network_prefix: str = 'oh-ws-'`
-    - `docker_subnet_pool: str = '10.231.0.0/16'`
-    - `docker_subnet_prefix_len: int = 28`
-    - `gateway_internal_host: str = 'gateway'`
-    - `gateway_internal_port: int = 8080`
-    - `allow_password_login: bool = True`
-    - `bootstrap_admin_email: str | None`
-    - `bootstrap_admin_password: SecretStr | None`
-    - `bootstrap_org_name: str = 'Default'`
-    - `session_ttl_s: int = 7*86400`
-    - `session_idle_s: int = 86400`
-    - `do_not_track: bool = True`
-  - `get_settings()`, cached.
-  - `create_app(settings: EditionSettings | None = None) -> FastAPI`; module-level `app = create_app()` is created lazily (so a test can override it).
-  - `GET /healthz` returns `{"ok": true}`.
-  - `run_migrations(database_url: str) -> None` runs Alembic programmatically (no `alembic.ini`) and is called at startup from the lifespan.
-  - `get_db() -> AsyncIterator[AsyncSession]`: commits on success, rolls back on error.
+- `EditionSettings` (pydantic-settings, `env_prefix='EDITION_'`). Fields:
+  - `public_url: AnyHttpUrl`
+  - `secret_key: SecretStr`
+  - `database_url: str`
+  - `allowed_origins: list[str] = []`, defaulting to the origin of `public_url`
+  - `listen_host: str = '0.0.0.0'`, `public_port: int = 8080`, `internal_port: int = 8081`
+  - `internal_hostname: str = 'gateway'`
+  - `gateway_container: str | None = None`. Defaults to `$HOSTNAME` when `/.dockerenv` exists, else None (host mode).
+  - `canvas_dir: Path | None = None`
+  - `workspace_image: str = 'ghcr.io/openhands/agent-canvas:1.47.0'`
+  - `workspace_idle_minutes: int = 60`
+  - `workspace_start_timeout_s: int = 240`
+  - `docker_subnet_pool: str = '10.231.0.0/16'`, `docker_subnet_prefix_len: int = 28`
+  - `allow_password_login: bool = True`
+  - `bootstrap_admin_email: str | None = None`, `bootstrap_admin_password: SecretStr | None = None`, `bootstrap_org_name: str = 'Default'`
+  - `default_llm_provider: str | None = None`, `default_llm_model: str | None = None`, `default_llm_base_url: str | None = None`, `default_llm_api_key: SecretStr | None = None`
+  - `session_ttl_s: int = 604800`, `session_idle_s: int = 86400`
+  - `do_not_track: bool = True`
+- `get_settings()`, cached.
+- `create_public_app(settings=None) -> FastAPI` and `create_internal_app(settings=None) -> FastAPI`.
+  - Both expose `GET /healthz` → `{"ok": true, "listener": "public"|"internal"}`.
+  - Their lifespan runs `run_migrations` once; it is shared state, created by a `GatewayState` object.
+  - `GatewayState` holds settings, the DB sessionmaker, `Crypto` and later the workspace manager. It exposes an async no-op hook `on_llm_default_changed(org_id: str) -> None`, which Task 7 replaces.
+  - Later tasks may register startup steps (bootstrap, idle loop) in this lifespan.
+- `__main__.main()` runs both `uvicorn.Server`s concurrently with `asyncio.gather`, on `listen_host:public_port` and `listen_host:internal_port`.
+- `run_migrations(database_url) -> None`: programmatic Alembic, no `alembic.ini`.
+- `get_db()`: commits on success, rolls back on error.
 - `edition/versions.json`:
+  `{"workspace_image":"ghcr.io/openhands/agent-canvas:1.47.0","workspace_image_source_commit":"02f5e03","agent_server_version":"1.65.0","upstream_refs":{"software-agent-sdk":"c7669f498e680c8f5c430bab19ce0b2b8f2dc895","automation":"61051caa62c58b6706bcb94dfdad38a679d1311f","extensions":"8a97e9b908611c9f79ff150ff5ff7a3951602908"}}`
+- `edition/.gitignore`: `.venv/`, `__pycache__/`, `*.db`, `e2e/.state/`, `gateway/.pytest_cache/`.
 
-```json
-{"workspace_image": "ghcr.io/openhands/agent-canvas:1.47.0",
- "agent_server_image": "ghcr.io/openhands/agent-server:1.65.0-python",
- "upstream": {"OpenHands": "9aa6c2c", "software-agent-sdk": "c7669f498e680c8f5c430bab19ce0b2b8f2dc895",
-              "automation": "61051caa62c58b6706bcb94dfdad38a679d1311f",
-              "extensions": "8a97e9b908611c9f79ff150ff5ff7a3951602908"}}
-```
-
-- [ ] **Step 1: Write the failing tests** in `test_app_boot.py`:
-  - `test_healthz`
-  - `test_missing_required_settings_raises`: no `EDITION_SECRET_KEY` gives a `ValidationError`.
-  - `test_migrations_run_idempotently`: on a tmp SQLite file, running twice is a no-op.
-- [ ] **Step 2: Run** `cd edition/gateway && uv run pytest tests/test_app_boot.py -q`. Expect FAIL: the package doesn't exist yet.
-- [ ] **Step 3: Implement.**
-  - Declare the deps with exact pins chosen at ≥ 7 days old.
-  - `uv lock`.
-  - Configure ruff (line length 100) and pytest (`asyncio_mode=auto`) in `pyproject.toml`.
-  - `conftest.py` provides:
-    - `settings` (tmp SQLite, a fixed test secret, `public_url=http://testserver`);
-    - `app` (`create_app(settings)` with migrations applied);
-    - `client` (`httpx.AsyncClient` with `ASGITransport`);
-    - `db` (a session).
-- [ ] **Step 4: Run** the task's tests. Expect PASS.
-- [ ] **Step 5: Commit** with `feat(edition): gateway project skeleton, settings, migrations`.
+- [ ] **Step 1: Write failing tests:**
+  - `test_public_and_internal_healthz`
+  - `test_missing_required_settings_raises`
+  - `test_migrations_run_idempotently` (tmp SQLite)
+  - `test_internal_paths_not_on_public_app`: `/llm/v1/model/info` and `/internal/x` return 404 on the public app.
+- [ ] **Step 2: Run** `cd edition/gateway && uv run pytest tests/test_app_boot.py -q`. Expect FAIL.
+- [ ] **Step 3: Implement.** Configure ruff (line length 100) and pytest (`asyncio_mode=auto`, `markers: docker`) in `pyproject.toml`, then run `uv lock`. `conftest.py` provides:
+  - `settings` (tmp SQLite, fixed test secret, `public_url=http://testserver`);
+  - `public_app`, `internal_app`;
+  - `client`, `internal_client` (`httpx.AsyncClient`, `ASGITransport`);
+  - `db`.
+- [ ] **Step 4: Run** the tests above. Expect PASS.
+- [ ] **Step 5: Commit** with `feat(edition): gateway skeleton, settings, migrations, two listeners`.
 
 ### Task 2: Security primitives
 
 **Files:**
-- Create: `security/passwords.py`, `security/tokens.py`, `security/crypto.py`
+- Create: `security/{passwords,tokens,crypto}.py`
 - Test: `tests/test_security.py`
 
 **Interfaces:**
-- `hash_password(pw) -> str`, `verify_password(pw, hashed) -> bool`.
+- `hash_password(pw) -> str` (argon2id), `verify_password(pw, hashed) -> bool`.
 - `new_token(nbytes=32) -> str`, `hash_token(token) -> str` (hex SHA-256), `tokens_equal(a, b) -> bool`.
-- `format_api_key(key_id, secret) -> str` returns `ohk_<key_id>_<secret>`; `parse_api_key(raw) -> tuple[str, str] | None`.
-- `Crypto(secret_key: bytes)`: `encrypt(str) -> str`, `decrypt(str) -> str`. Fernet with a key derived via HKDF-SHA256 from `EDITION_SECRET_KEY`, info `b"edition/v1"`. `decrypt` raises `ValueError` on a bad token.
+- `format_api_key(key_id, secret) -> str` gives `ohk_<key_id>_<secret>`; `parse_api_key(raw) -> tuple[str,str] | None`.
+- `Crypto(secret_key: bytes)`: `encrypt(str) -> str` and `decrypt(str) -> str`. Uses Fernet with an HKDF-SHA256 key (info `b"edition/v1"`). `ValueError` on a bad token.
 
-- [ ] **Step 1: Write the failing tests:**
+- [ ] **Step 1: Write failing tests:**
   - `test_password_roundtrip_and_argon2id_prefix`
   - `test_api_key_roundtrip`
   - `test_parse_api_key_rejects` (`"", "ohk_", "ohk_a", "Bearer x"`)
   - `test_crypto_roundtrip_and_tamper`
-  - `test_tokens_equal_constant_time_semantics`
 - [ ] **Step 2: Run them.** Expect FAIL.
 - [ ] **Step 3: Implement.**
 - [ ] **Step 4: Run them.** Expect PASS.
@@ -183,31 +195,39 @@ src/                                   Canvas edition UI (Task 10)
 - Test: `tests/test_identity.py`
 
 **Interfaces:**
-- **Tables** (UUID string ids; `created_at` everywhere):
+- Tables. Ids are UUID strings; every table has `created_at`.
 
 | Table | Columns | Notes |
 |---|---|---|
 | `users` | `id`, `email` (unique, normalized), `display_name`, `password_hash`, `status` (`active`/`suspended`), `is_instance_admin`, `last_login_at` | |
-| `orgs` | `id`, `name`, `slug` (unique), `status`, `settings` (JSON: `allow_sharing`, `allow_public_links`, `allow_personal_llm_keys`, `allow_sudo`) | |
-| `org_members` | `org_id`, `user_id`, `role`, `status`, `managed_by_sso` (bool) | PK(`org_id`, `user_id`) |
+| `orgs` | `id`, `name`, `slug` (unique), `status`, `settings` (JSON) | `settings` holds `allow_sharing=true`, `allow_public_links=false`, `allow_personal_llm_keys=true`, `allow_sudo=true` |
+| `org_members` | `org_id`, `user_id`, `role`, `status`, `managed_by_sso=false` | PK(`org_id`, `user_id`) |
 | `invitations` | `id`, `org_id`, `email`, `role`, `token_hash`, `invited_by`, `expires_at`, `accepted_at`, `revoked_at` | |
 | `api_keys` | `id`, `user_id`, `org_id` (nullable), `name`, `secret_hash`, `expires_at`, `last_used_at`, `revoked_at` | |
 | `sessions` | `id`, `user_id`, `token_hash` (unique), `active_org_id`, `expires_at`, `last_seen_at`, `revoked_at`, `user_agent` | |
-| `workspaces` | `id`, `user_id`, `org_id`, unique(`user_id`, `org_id`), `status` (`stopped`/`starting`/`running`/`error`), `container_ref`, `network_ref`, `session_key_enc`, `llm_key_hash`, `webhook_token_hash`, `last_active_at`, `error` | |
-| `conversations` | `id` (the agent-server conversation UUID), `workspace_id`, `user_id`, `org_id`, `title`, `created_at`, `updated_at` | Filled from workspace webhooks |
+| `workspaces` | `id`, `user_id`, `org_id`, `status`, `status_changed_at`, `container_ref`, `network_ref`, `session_key_enc`, `llm_key_enc`, `llm_key_hash` (indexed), `webhook_token_enc`, `webhook_token_hash`, `last_active_at`, `error` | unique(`user_id`, `org_id`); `status` is `stopped`/`starting`/`running`/`error` |
+| `conversations` | `workspace_id`, `id`, `user_id`, `org_id`, `title`, `updated_at` | **PK(`workspace_id`, `id`)**; filled from webhooks |
 | `audit_events` | `id`, `at`, `actor_user_id`, `org_id`, `action`, `target_type`, `target_id`, `details` (JSON), `ip` | |
-| `org_llm_settings` | `org_id` (PK), `provider`, `model`, `base_url`, `api_key_enc` | The phase-1 single default model; phase 4 replaces it with the catalog |
+| `org_llm_settings` | `org_id` (PK), `provider`, `model`, `base_url`, `api_key_enc`, `updated_at` | |
 
-- **Services** take an `AsyncSession` and do not commit:
+- Services take an `AsyncSession` and do not commit.
   - `normalize_email(str) -> str`
-  - `UserService`: `create(email, *, display_name=None, password=None, is_instance_admin=False)` (raises `DuplicateEmailError`), `get`, `get_by_email`, `authenticate_password(email, pw) -> User | None`, `set_password`, `set_status`, `count_instance_admins`
-  - `OrgService`: `create(name, owner) -> Org` (unique slug), `get`, `list_for_user(user) -> list[tuple[Org, OrgMember]]`, `membership(org_id, user_id)`, `add_member(org, user, role, managed_by_sso=False)`, `set_role`, `remove_member` (both raise `LastOwnerError`), `update_settings(org, **policy)`
-  - `InvitationService`: `create(org, email, role, invited_by) -> (Invitation, raw_token)`, `get_valid(raw)`, `accept(raw, user)` (idempotent, email must match), `revoke`, `list_open(org)`
-  - `ApiKeyService`: `create(user, name, org_id=None, expires_at=None) -> (ApiKey, raw)`, `authenticate(raw) -> ApiKey | None`, `list_for_user`, `revoke(user, key_id)`
-  - `SessionService`: `create(user, active_org_id, user_agent) -> (Session, raw)`, `authenticate(raw) -> Session | None` (absolute and idle expiry, sliding `last_seen_at`), `set_active_org`, `revoke(raw)`
-  - `AuditLog`: `record(db, *, actor, org_id, action, target_type, target_id, details=None, ip=None)`
+  - `UserService`:
+    - `create(email, *, display_name=None, password=None, is_instance_admin=False)`, which raises `DuplicateEmailError`
+    - `get`, `get_by_email`, `authenticate_password(email, pw) -> User | None`
+    - `set_password`, `set_status`, `count_instance_admins`
+  - `OrgService`:
+    - `create(name, owner) -> Org`
+    - `get`, `list_for_user(user)`, `membership(org_id, user_id)`
+    - `add_member(org, user, role, managed_by_sso=False)`
+    - `set_role` and `remove_member`, both of which raise `LastOwnerError`
+    - `set_member_status`, `update_settings(org, **policy)`, `count_active_owners`
+  - `InvitationService`: `create(org, email, role, invited_by) -> (Invitation, raw)`, `get_valid(raw)`, `accept(raw, user)` (idempotent; the email must match), `revoke`, `list_open`.
+  - `ApiKeyService`: `create(user, name, org_id=None, expires_at=None) -> (ApiKey, raw)`, `authenticate(raw)`, `list_for_user`, `revoke`.
+  - `SessionService`: `create(user, active_org_id, user_agent) -> (Session, raw)`, `authenticate(raw)` (absolute and idle expiry, sliding), `set_active_org`, `revoke`.
+  - `AuditLog.record(db, *, actor, org_id, action, target_type, target_id, details=None, ip=None)`.
 
-- [ ] **Step 1: Write the failing tests:**
+- [ ] **Step 1: Write failing tests:**
   - `test_email_normalization_single_user`
   - `test_org_create_owner_and_unique_slug`
   - `test_last_owner_guard_remove_and_demote`
@@ -216,9 +236,12 @@ src/                                   Canvas edition UI (Task 10)
   - `test_session_idle_and_absolute_expiry`
   - `test_audit_record_persists`
   - `test_workspace_unique_per_user_org`
+  - `test_conversation_pk_is_workspace_scoped`: the same conversation id can exist in two workspaces as separate rows.
 - [ ] **Step 2: Run them.** Expect FAIL.
 - [ ] **Step 3: Implement.**
-- [ ] **Step 4: Run them.** Expect PASS. Also run once against Postgres: `EDITION_TEST_DATABASE_URL=postgresql+asyncpg://postgres:postgres@127.0.0.1:55432/edition_test uv run pytest tests/test_identity.py -q`, with the database started by `docker run -d --name edition-pg -p 55432:5432 -e POSTGRES_PASSWORD=postgres postgres:16`.
+- [ ] **Step 4: Run them.** Expect PASS. Also run once on Postgres:
+  `docker run -d --name edition-pg -p 55432:5432 -e POSTGRES_PASSWORD=postgres postgres:16`, then
+  `EDITION_TEST_DATABASE_URL=postgresql+asyncpg://postgres:postgres@127.0.0.1:55432/postgres uv run pytest tests/test_identity.py -q`.
 - [ ] **Step 5: Commit** with `feat(edition): users, orgs, members, invitations, keys, sessions, audit`.
 
 ### Task 4: Org RBAC, request identity, CSRF
@@ -229,47 +252,47 @@ src/                                   Canvas edition UI (Task 10)
 
 **Interfaces:**
 - `OrgRole = Literal['owner','admin','member']`.
-- `class OrgPermission(StrEnum)`. Values are exactly those in design §6's org table:
+- `class OrgPermission(StrEnum)` uses exactly the design §6 org names:
   - `org.view`, `org.edit`, `org.delete`
   - `members.view`, `members.manage`, `members.manage_owners`
   - `teams.view`, `teams.manage`
   - `llm.view_models`, `llm.manage`
   - `budgets.view_org`, `budgets.manage`
   - `sso.manage`, `bots.manage`, `audit.view`, `workspaces.manage`
-- `ORG_ROLE_PERMISSIONS: dict[OrgRole, frozenset[OrgPermission]]`.
-- `RequestIdentity` (frozen):
-  - `user`, `org`, `membership`
-  - `auth: Literal['session','api_key']`
-  - `session | None`, `api_key | None`
-  - `permissions: frozenset[OrgPermission]`
+- `ORG_ROLE_PERMISSIONS` maps each role to its set from that table.
+- `RequestIdentity` (frozen): `user`, `org`, `membership`, `auth: Literal['session','api_key']`, `session`, `api_key`, `permissions`.
 - `async resolve_identity(request, db, settings) -> RequestIdentity | None`. Credential order:
   1. the `openhands_auth` cookie;
-  2. `Authorization: Bearer ohk_…`;
-  3. `X-Session-API-Key: ohk_…`, for desktop Canvas pointing at the edition with a personal key.
+  2. `Authorization: Bearer ohk_…`.
 
-  The placeholder `edition-session` is ignored as a credential. The org is:
-  - the key's bound org;
-  - else `X-Org-Id` (a key bound to an org with a different header gets 403);
+  `X-Session-API-Key` is never a credential. The org is:
+  - the key's bound org (a mismatching `X-Org-Id` gets 403);
+  - else `X-Org-Id`;
   - else the session's `active_org_id`;
   - else the first active membership.
 
-  A suspended user, org or membership gets 403 `{"detail":"…suspended"}`. Instance admins get every permission in any org.
-- FastAPI dependencies:
-  - `current_identity()`: 401 JSON `{"detail":"Not authenticated"}` when missing;
-  - `require(permission)`: 403 `{"detail":"Missing permission: <name>"}`.
-- `enforce_csrf(request, identity)`: a cookie-authenticated unsafe method needs `Origin` in `allowed_origins` **and** the header `X-Session-API-Key` or `X-Requested-With`; otherwise 403 `{"detail":"Cross-site request blocked"}`.
+  Suspended users, orgs or memberships get 403 (`"Organization is suspended"` / `"User membership is suspended"` / `"User is suspended"`). Instance admins hold every permission.
+- Dependencies:
+  - `current_identity()`: 401 `{"detail":"Not authenticated"}`
+  - `require(permission)`: 403 `{"detail":"Missing permission: <name>"}`
+- CSRF:
+  - `enforce_csrf_json(request, identity)`: for cookie-authenticated unsafe JSON API calls, require `Origin` ∈ `allowed_origins` **and** a header `X-Requested-With` or `X-Session-API-Key`.
+  - `enforce_csrf_form(request)`: for the HTML form posts (login, logout, invite accept), require `Origin` (or `Referer` origin) ∈ `allowed_origins`.
+  - `check_ws_origin(websocket)`: for cookie-authenticated WebSocket upgrades, require an allowed `Origin`.
+  - Bearer-authenticated requests are exempt.
 
-- [ ] **Step 1: Write the failing tests:**
-  - `test_role_matrix_exact`: asserts each role's set exactly as in design §6.
+- [ ] **Step 1: Write failing tests:**
+  - `test_role_matrix_exact`
   - `test_cookie_identity_and_active_org`
   - `test_bearer_key_identity`
   - `test_bound_key_wrong_org_header_403`
-  - `test_placeholder_key_is_not_a_credential`
+  - `test_session_api_key_header_is_not_a_credential`
   - `test_suspended_org_403`
   - `test_member_lacks_members_manage`
   - `test_instance_admin_all_permissions`
-  - `test_csrf_blocks_cross_origin_cookie_write`
-  - `test_csrf_allows_bearer_write`
+  - `test_csrf_json_blocks_cross_origin_cookie_write`
+  - `test_csrf_form_allows_same_origin_form_post`
+  - `test_ws_origin_required_for_cookie_auth`
 - [ ] **Step 2: Run them.** Expect FAIL.
 - [ ] **Step 3: Implement.**
 - [ ] **Step 4: Run them.** Expect PASS.
@@ -278,304 +301,367 @@ src/                                   Canvas edition UI (Task 10)
 ### Task 5: Sign-in pages and routes, bootstrap, invitations
 
 **Files:**
-- Create:
-  - `web/pages.py`
-  - `web/templates/{base,login,invite}.html`
-  - `api/auth.py`
-  - `bootstrap.py`
+- Create: `web/pages.py`, `web/templates/{base,login,invite}.html`, `api/auth.py`, `bootstrap.py`
 - Test: `tests/test_auth_flow.py`
 
 **Interfaces:**
 
 | Method + path | Behaviour |
 |---|---|
-| `GET /login?returnTo=` | HTML. The password form appears when `allow_password_login`; there is an empty SSO list (phase 3). |
-| `POST /api/edition/v1/auth/login` | Form or JSON `{email, password, returnTo?}`. Success sets the cookie and gives 303 to `safe_return_to()` (form) or 200 `{user_id}` (JSON). Failure gives 401 `{"detail":"Invalid email or password"}`. |
-| `POST /api/edition/v1/auth/logout` | 204; revokes and clears. `GET /logout` also works (form-free) and redirects to `/login`. |
-| `GET /invite/{token}` | HTML: accept, plus a set-password form for a new account. |
-| `POST /api/edition/v1/invitations/accept` | `{token, password?, display_name?}` |
+| `GET /login?returnTo=` | HTML: password form (if allowed), empty SSO list (phase 3) |
+| `POST /api/edition/v1/auth/login` | Form or JSON. Form posts use `enforce_csrf_form`. Success sets the cookie, then 303 to `safe_return_to()` (form) or 200 `{user_id}` (JSON). Failure: 401 `{"detail":"Invalid email or password"}`. |
+| `POST /api/edition/v1/auth/logout` and `GET /logout` | Revoke the session, clear the cookie, send `Clear-Site-Data: "storage"`, redirect to `/login` |
+| `GET /invite/{token}` | HTML accept page; a new account also gets a set-password form |
+| `POST /api/edition/v1/invitations/accept` | Form or JSON `{token, password?, display_name?}` |
 
-- `safe_return_to(v: str | None) -> str` accepts only a relative path starting with exactly one `/`; anything else returns `/`.
-- `async bootstrap(db, settings, log) -> None`. If there are no instance admins and `bootstrap_admin_email` is set, it creates the admin, the `bootstrap_org_name` org (admin as owner) and an org LLM settings row from the `EDITION_DEFAULT_LLM_*` env if present. With no password set, it logs `Edition setup link: <public_url>/invite/<token>`. It is idempotent.
+- `safe_return_to(v) -> str` allows only a relative path starting with exactly one `/`; anything else becomes `/`.
+- `async bootstrap(db, settings, log)`: when there are no instance admins and `bootstrap_admin_email` is set, it creates:
+  - the admin;
+  - the `bootstrap_org_name` org, with the admin as owner;
+  - an `org_llm_settings` row from the `default_llm_*` settings, if a model is set.
 
-- [ ] **Step 1: Write the failing tests:**
+  With no password, it logs `Edition setup link: <public_url>/invite/<token>`. It is idempotent.
+
+- [ ] **Step 1: Write failing tests:**
   - `test_login_sets_httponly_lax_cookie`
-  - `test_login_rejects_offsite_return_to`: parametrize `https://evil.example`, `//evil.example`, `/\evil`
+  - `test_login_rejects_offsite_return_to`, parametrized over `https://evil.example`, `//evil.example`, `/\evil`
   - `test_bad_login_same_message`
-  - `test_logout_revokes`
+  - `test_logout_revokes_and_clears_site_data`
   - `test_bootstrap_once_and_setup_link`
+  - `test_bootstrap_creates_default_llm_row`
   - `test_invite_accept_new_user_sets_password_and_membership`
+  - `test_signed_in_user_accepts_second_org_invite_via_form`
 - [ ] **Step 2: Run them.** Expect FAIL.
-- [ ] **Step 3: Implement.** Jinja2 autoescape, minimal inline CSS, no external assets.
+- [ ] **Step 3: Implement.** Jinja2 with autoescape; minimal inline CSS; no external assets.
 - [ ] **Step 4: Run them.** Expect PASS.
 - [ ] **Step 5: Commit** with `feat(edition): sign-in, logout, invitations, first-admin bootstrap`.
 
-### Task 6: Edition API: me, capabilities, orgs, members, invitations, API keys, audit, org LLM default
+### Task 6: Edition API (me, capabilities, orgs, members, invitations, API keys, audit, org LLM default)
 
 **Files:**
 - Create: `api/{me,orgs,api_keys,audit}.py`
 - Test: `tests/test_edition_api.py`
 
-**Interfaces** (all JSON under `/api/edition/v1`):
+**Interfaces.** All JSON, under `/api/edition/v1` on the public app.
 
-| Method + path | Permission | Response |
+| Method + path | Permission | Response / rules |
 |---|---|---|
-| `GET /capabilities` | none | `{"edition":"multi-user","version":"<pkg version>","features":{"teams":false,"sso":false,"budgets":false,"sharing":false,"bots":false},"auth":{"password":bool,"sso_providers":[]}}` |
+| `GET /capabilities` | none | `{"edition":"multi-user","version":"<pkg>","features":{"teams":false,"sso":false,"budgets":false,"sharing":false,"bots":false},"auth":{"password":bool,"sso_providers":[]}}` |
 | `GET /me` | identity | `{user:{id,email,display_name,is_instance_admin}, active_org:{id,name,role,permissions:[...]}, orgs:[{id,name,role}]}` |
-| `POST /session/active-org` `{org_id}` | identity, member | 204; updates the session. API keys get 400. |
-| `GET/POST /orgs` | identity / instance admin | list / create |
-| `GET/PATCH/DELETE /orgs/{id}` | `org.view` / `org.edit` / `org.delete` | PATCH accepts `name` and the `settings` policy keys |
+| `POST /session/active-org` `{org_id}` | session, and a member of that org | 204 |
+| `GET/POST /orgs` | identity / instance admin | |
+| `GET/PATCH/DELETE /orgs/{id}` | `org.view` / `org.edit` / `org.delete` | |
 | `GET /orgs/{id}/members?query&limit&cursor` | `members.view` | `{items:[{user_id,email,display_name,role,status,managed_by_sso}], next_cursor}` |
-| `PATCH /orgs/{id}/members/{uid}` `{role?,status?}` | `members.manage`; owners need `members.manage_owners` | member; 409 for the last owner |
-| `DELETE /orgs/{id}/members/{uid}` | `members.manage`, or self | 204; 409 for the last owner |
-| `GET/POST /orgs/{id}/invitations`, `DELETE …/{inv}` | `members.manage` | POST returns `invite_url` once |
-| `GET/POST /api-keys`, `DELETE /api-keys/{id}` | identity | POST `{name, org_id?, expires_in_days?}` returns `key` once |
-| `GET /orgs/{id}/audit?cursor&limit&action` | `audit.view` | events, newest first |
-| `GET/PUT /orgs/{id}/llm-default` | `llm.manage` | `{provider, model, base_url, api_key_set}`; PUT accepts `api_key` (write-only) |
+| `PATCH /orgs/{id}/members/{uid}` `{role?,status?}` | `members.manage` | Touching an owner (role to or from owner, or suspending an owner) also needs `members.manage_owners`. 409 if it would leave no active owner. |
+| `DELETE /orgs/{id}/members/{uid}` | `members.manage`, or self | Removing an owner needs `members.manage_owners`. 409 for the last owner. |
+| `GET/POST /orgs/{id}/invitations`, `DELETE …/{inv}` | `members.manage` | Inviting as owner needs `members.manage_owners`. POST returns `invite_url` once. |
+| `GET/POST /api-keys`, `DELETE /api-keys/{id}` | identity | POST returns `key` once. |
+| `GET /orgs/{id}/audit?cursor&limit&action` | `audit.view` | |
+| `GET/PUT /orgs/{id}/llm-default` | `llm.manage` | `{provider, model, base_url, api_key_set}`; the key is write-only. PUT calls `on_llm_default_changed(org_id)`. Task 1 defines this as a no-op hook on `GatewayState`; Task 7 makes it re-apply LLM setup to the org's running workspaces. |
 
-Every state-changing route writes an audit event.
+Every state change writes an audit event.
 
-- [ ] **Step 1: Write the failing tests**, one per row, plus:
+- [ ] **Step 1: Write failing tests.** One per row, plus:
   - `test_member_cannot_invite_403`
-  - `test_admin_cannot_grant_owner_403`
+  - `test_admin_cannot_grant_or_remove_or_suspend_owner_403`
   - `test_cannot_remove_last_owner_409`
   - `test_active_org_switch_changes_me`
   - `test_api_key_shown_once`
   - `test_llm_default_never_returns_key`
+  - `test_llm_default_put_calls_hook`
   - `test_audit_written_for_role_change`
 - [ ] **Step 2: Run them.** Expect FAIL.
 - [ ] **Step 3: Implement.**
 - [ ] **Step 4: Run them.** Expect PASS.
 - [ ] **Step 5: Commit** with `feat(edition): edition admin API`.
 
-### Task 7: Workspaces: Docker driver, manager, LLM setup in the workspace
+### Task 7: Workspaces: keys, Docker driver, manager, LLM setup, idle stop
 
 **Files:**
-- Create:
-  - `workspaces/{driver,docker_driver,manager,llm_setup}.py`
-  - `tests/fakes/fake_driver.py`
-- Test:
-  - `tests/test_workspaces.py`
-  - `tests/integration/test_docker_real.py` (`@pytest.mark.docker`; skipped when there's no daemon or image)
+- Create: `workspaces/{driver,docker_driver,manager,keys,llm_setup,idle}.py`, `tests/fakes.py`
+- Modify: `app.py` (wire `on_llm_default_changed` and the idle loop into the lifespan)
+- Test: `tests/test_workspaces.py`, `tests/integration/test_docker_real.py` (`@pytest.mark.docker`)
 
 **Interfaces:**
-- `WorkspaceDriver(Protocol)`:
-  - `async ensure_network(ws) -> str`
-  - `async start(ws, env: dict[str,str]) -> str`, returning the container ref
+- **Keys** (`keys.py`). One stable LLM key per workspace, rotated only by an explicit reset.
+  - `issue_workspace_secrets(ws) -> None` fills:
+    - `session_key_enc`;
+    - `llm_key_enc` and `llm_key_hash`;
+    - `webhook_token_enc` and `webhook_token_hash`.
+  - Accessors:
+    - `session_key(ws) -> str`
+    - `llm_key(ws) -> str`
+    - `webhook_token(ws) -> str`
+  - `async workspace_for_llm_key(db, raw) -> Workspace | None`.
+- **`WorkspaceDriver` (Protocol):**
+  - `async start(ws, env) -> str`
   - `async stop(ws)`
   - `async status(ws) -> Literal['running','stopped','missing']`
-  - `async internal_base_url(ws) -> str`, e.g. `http://oh-ws-<id>:8000`
-  - `async remove(ws, *, keep_volume=True)`
-- `DockerWorkspaceDriver(settings)`:
-  - **Container name:** `oh-ws-<workspace_id>`.
-  - **Volumes:** `oh-ws-<id>-home` mounted at `/home/openhands/.openhands`, and `oh-ws-<id>-workspace` at `/workspace`.
-  - **Network:** a dedicated bridge network named `oh-ws-<id>`, on a `/28` subnet allocated from `docker_subnet_pool` (skipping ones in use). The gateway container joins every workspace network, aliased `gateway`. When the gateway is not in Docker (dev/tests), the driver falls back to publishing port 8000 on `127.0.0.1` only.
-  - **Labels:** `edition.workspace_id`, `edition.user_id`, `edition.org_id`.
-  - **Env:**
-    - `LOCAL_BACKEND_API_KEY` = the workspace session key
-    - `AUTOMATION_BASE_URL` = `<public_url>/w/<id>`
-    - `OH_WEBHOOKS_0_BASE_URL` = `http://gateway:<port>/internal/workspaces/<id>/webhooks`
-    - `OH_WEBHOOKS_0_HEADERS` = `{"X-Edition-Webhook-Token": "<token>"}`
-    - `OH_ENABLE_VSCODE` = `true`
-  - Hardening flags are added in phase 6 (Task list there).
-- `WorkspaceManager(db, driver, settings, crypto)`:
+  - `async ingress_url(ws) -> str` (`http://oh-ws-<id>:8000`)
+  - `async editor_url(ws) -> str` (`http://oh-ws-<id>:8001`)
+  - `async remove(ws, keep_volumes=True)`
+  - `async cleanup_all()`: removes by label `edition.managed=true`; used by the tests and e2e.
+- **`DockerWorkspaceDriver(settings)`.** It runs the Docker SDK through `asyncio.to_thread`.
+  - Container `oh-ws-<id>`, with labels `edition.managed=true`, `edition.workspace_id`, `edition.user_id`, `edition.org_id`.
+  - Named volumes:
+    - `oh-ws-<id>-home` → `/home/openhands/.openhands`
+    - `oh-ws-<id>-projects` → `/projects`
+  - Network: its own bridge network `oh-ws-<id>` with an explicit `/28` subnet taken from `docker_subnet_pool`, skipping subnets in use.
+    - **Docker mode** (`gateway_container` set): the gateway container is connected to the workspace network with the alias `internal_hostname`.
+    - **Host mode** (tests and dev): the container is also given `extra_hosts={internal_hostname: 'host-gateway'}` and publishes `8000` and `8001` on `127.0.0.1` only. In this mode `ingress_url` and `editor_url` return those loopback ports.
+  - A Docker name-conflict 409 on create means the container already exists, so the driver starts the existing one.
+- **Env sent to every workspace:**
+  - `OH_SESSION_API_KEYS_0` and `LOCAL_BACKEND_API_KEY` = session key
+  - `OH_WEBHOOKS_0_BASE_URL=http://<internal_hostname>:<internal_port>/internal/workspaces/<id>/webhooks`
+  - `OH_WEBHOOKS_0_HEADERS={"X-Edition-Webhook-Token":"<token>"}`
+  - `DO_NOT_TRACK=1`, `VITE_DO_NOT_TRACK=1`, `OH_ENABLE_VSCODE=true`
+  - No `AUTOMATION_BASE_URL`.
+- **`WorkspaceManager(db_factory, driver, settings, crypto)`:**
   - `async get_or_create(user, org) -> Workspace`
-  - `async ensure_running(ws) -> str`, returning the base URL:
-    - a per-workspace `asyncio.Lock` plus a DB row status transition, so concurrent callers start it only once;
-    - waits for `GET {base}/api/automation/health` and `GET {base}/alive` within `workspace_start_timeout_s`;
-    - then calls `llm_setup.apply(ws)`.
-  - `async touch(ws)`: updates `last_active_at` at most once a minute.
-  - `async stop_idle()`: stops running workspaces idle longer than `workspace_idle_minutes` that have no running conversations, checked via `GET {base}/api/conversations/search?status=running` or the equivalent.
-  - `async session_key(ws) -> str`.
-- `llm_setup.apply(ws)`:
-  - upserts the agent-server LLM profile `org-default` via `POST {base}/api/profiles/org-default` with `{model:"litellm_proxy/default", base_url:"http://gateway:<port>/llm", api_key:<workspace LLM key>}`;
-  - activates it via `POST {base}/api/profiles/org-default/activate`;
-  - only when the org has an LLM default configured.
+  - `async ensure_running(ws_id) -> None`:
+    1. A DB compare-and-set `stopped|error → starting` (a row stuck in `starting` for longer than `workspace_start_timeout_s` is treated as `error`). The loser waits and polls.
+    2. `driver.start`.
+    3. Wait for `GET {ingress}/alive` and `GET {ingress}/api/automation/health`.
+    4. `llm_setup.apply`.
+    5. Set the status to `running`.
+  - `async status(ws_id)`
+  - `async touch(ws_id)`: at most one DB write per minute.
+  - `async reapply_llm_for_org(org_id)`
+  - `async reset(ws_id)`: rotate the keys, recreate the container, keep the volumes.
+- **`llm_setup.apply(ws)`** is always applied, even if the org has no LLM default yet; `/llm` then answers 503. Steps:
+  1. `POST {ingress}/api/profiles/org-default` with `{"llm":{"model":"litellm_proxy/default","base_url":"http://<internal_hostname>:<internal_port>/llm","api_key":"<llm key>"},"include_secrets":true}`.
+  2. `POST {ingress}/api/profiles/org-default/activate`.
+  3. Upsert and activate the agent profile `default` with `llm_profile_ref:"org-default"`, using exactly the request shape of `ensureMockLLMAgentProfile` in `tests/e2e/mock-llm/utils/mock-llm-helpers.ts:539-594`.
 
-- [ ] **Step 1: Write the failing tests:**
+  All calls carry `X-Session-API-Key: <session key>`.
+- **`idle.py` `async stop_idle(manager)`.** Runs every 60 s from the lifespan. It stops a `running` workspace only when all of these hold:
+  - `last_active_at` is older than `workspace_idle_minutes`;
+  - `GET {ingress}/api/conversations/count?status=running` is 0 and `…?status=waiting_for_confirmation` is 0;
+  - `GET {ingress}/api/automation/v1?limit=100` lists no enabled automation with a cron trigger.
+
+- [ ] **Step 1: Write failing tests** (with the fake driver unless noted):
   - `test_get_or_create_unique`
-  - `test_concurrent_ensure_running_single_container`: two concurrent `ensure_running` calls give one `driver.start`.
-  - `test_ensure_running_waits_for_health_then_llm_setup`
-  - `test_env_contains_session_key_webhook_and_automation_url`
-  - `test_idle_stop_skips_running_conversations`
+  - `test_concurrent_ensure_running_single_container`, including a simulated name-conflict
+  - `test_stuck_starting_recovered`
+  - `test_env_has_session_keys_webhook_dnt_no_automation_base_url`
+  - `test_llm_key_stable_across_restarts_rotated_on_reset`
+  - `test_llm_setup_profile_body_shape_and_agent_profile_ref` (against a recording fake ingress)
+  - `test_reapply_on_llm_default_change`
+  - `test_idle_stop_respects_running_conversations_and_schedules`
   - `test_subnet_allocation_skips_used`
-  - Real-Docker tests in `integration/test_docker_real.py`:
-    - `test_real_workspace_starts_and_answers_alive`
-    - `test_missing_container_recreated_from_volume`: create a conversation file, remove the container, call `ensure_running` again, and the conversation is still present.
+  - Real Docker:
+    - `test_real_workspace_starts_alive_and_requires_key`: `/api/settings` gives 401 without the key and 200 with it.
+    - `test_missing_container_recreated_from_volumes`: a conversation and a file under `/projects` both survive container removal.
+    - `test_cleanup_all_removes_labelled_resources`
 - [ ] **Step 2: Run them.** Expect FAIL.
 - [ ] **Step 3: Implement.**
-- [ ] **Step 4: Run** `uv run pytest -q` and `uv run pytest -q -m docker tests/integration`. Expect PASS. The real test pulls `ghcr.io/openhands/agent-canvas:1.47.0`.
-- [ ] **Step 5: Commit** with `feat(edition): per-person Docker workspaces`.
+- [ ] **Step 4: Run** `uv run pytest -q` and `uv run pytest -q -m docker tests/integration`. Expect PASS.
+- [ ] **Step 5: Commit** with `feat(edition): per-person workspaces with stable keys and idle stop`.
 
-### Task 8: LLM gateway (pass-through) and workspace LLM keys
+### Task 8: LLM gateway (internal listener)
 
 **Files:**
-- Create: `llm/{keys,gateway}.py`, `tests/fakes/fake_llm.py`
-- Test: `tests/test_llm_gateway.py`
+- Create: `llm/{gateway,allowlist}.py`
+- Modify: `app.py` (mount on the internal app only)
+- Test: `tests/test_llm_gateway.py`, `tests/servers.py` (a real-port fake OpenAI upstream on uvicorn)
 
 **Interfaces:**
-- `issue_workspace_llm_key(ws) -> str`: rotated on each `llm_setup.apply`; stored as `llm_key_hash`.
-- `authenticate_llm_key(raw) -> Workspace | None`.
-- Routes, mounted at `/llm`. All require `Authorization: Bearer <workspace LLM key>`.
-  - `POST /llm/v1/chat/completions` and `POST /llm/chat/completions`:
-    - map the alias `default` to the org's `org_llm_settings`;
-    - call `litellm.acompletion(model=<provider/model>, api_key=<decrypted>, api_base=<base_url>, **body)`;
-    - stream the SSE chunks through, with `stream_options.include_usage=true` forced;
-    - return `x-litellm-response-cost`.
-  - `POST /llm/v1/responses` and `POST /llm/responses`: `litellm.aresponses`, same pattern.
-  - `GET /llm/v1/model/info`: `{"data":[{"model_name":"default","litellm_params":{"model":"<upstream>"},"model_info":{...litellm.get_model_info if known...,"supported_endpoints":["/v1/chat/completions"] (+"/v1/responses" when the upstream supports it)}}]}`.
-- Not configured gives 503 `{"error":{"message":"No LLM configured for this organization","type":"configuration_error"}}`.
+- **Routes** on the internal app only. All need `Authorization: Bearer <workspace LLM key>`, which is resolved with `workspace_for_llm_key`; otherwise 401 in OpenAI error shape.
+  - `POST /llm/v1/chat/completions` and `POST /llm/chat/completions`
+  - `POST /llm/v1/responses` and `POST /llm/responses`
+  - `GET /llm/v1/model/info`
+- **Allow-lists** (`allowlist.py`): only these body fields are forwarded.
 
-- [ ] **Step 1: Write the failing tests:**
+| Endpoint | Fields |
+|---|---|
+| Chat completions | `messages, tools, tool_choice, temperature, top_p, max_tokens, max_completion_tokens, stop, seed, stream, stream_options, response_format, reasoning_effort, thinking, parallel_tool_calls, user, n, presence_penalty, frequency_penalty, logprobs, top_logprobs, prompt_cache_key, prompt_cache_retention, metadata` |
+| Responses | `input, instructions, tools, tool_choice, temperature, top_p, max_output_tokens, stream, reasoning, include, store, parallel_tool_calls, metadata, text, truncation, prompt_cache_key` |
+
+  Anything else is dropped, including `model`, `api_key`, `api_base`, `base_url`, `custom_llm_provider`, `extra_headers`, `extra_body`, `model_list`, `api_version`, `litellm_*` and `mock_*`.
+- **Model resolution:**
+  - The alias `default` maps to the `org_llm_settings` of the workspace's org.
+  - The upstream call is `litellm.acompletion(model=f"{provider}/{model}" unless model already has a provider prefix, api_key=<decrypted>, api_base=<base_url or None>, **allowed)`.
+  - Streams force `stream_options={"include_usage": True}`.
+- **Streaming:**
+  - SSE `data: <chunk.model_dump_json(exclude_none=True)>\n\n` and finally `data: [DONE]\n\n`.
+  - The final usage chunk gets `usage.cost` when the cost is known.
+- **Cost:** `litellm.completion_cost` wrapped in try/except, falling back to `None`. Non-stream responses also carry the header `x-litellm-response-cost` when known.
+- **Errors:**
+  - Not configured: 503 `{"error":{"message":"No LLM configured for this organization","type":"configuration_error","code":"no_llm"}}`.
+  - Upstream errors map to the same HTTP status in OpenAI error shape.
+
+- [ ] **Step 1: Write failing tests** against the real-port fake upstream:
   - `test_rejects_missing_or_bad_key_401`
-  - `test_chat_completion_passthrough_uses_org_key`: a fake upstream with respx asserts the `Authorization` header carries the org key, never the workspace key.
-  - `test_streaming_passthrough_has_usage_chunk_and_done`
+  - `test_passthrough_uses_org_key_never_workspace_key`
+  - `test_body_cannot_redirect_upstream`: a body with `base_url=http://evil`, `api_key`, `extra_headers` or `litellm_params` still hits the fake upstream with the org key, and the evil server gets no request.
+  - `test_streaming_has_usage_chunk_cost_and_done`
+  - `test_responses_passthrough`
   - `test_model_info_shape`
   - `test_no_llm_configured_503`
+  - `test_llm_not_on_public_app`
 - [ ] **Step 2: Run them.** Expect FAIL.
 - [ ] **Step 3: Implement.**
 - [ ] **Step 4: Run them.** Expect PASS.
-- [ ] **Step 5: Commit** with `feat(edition): pass-through LLM gateway with per-workspace keys`.
+- [ ] **Step 5: Commit** with `feat(edition): internal LLM gateway with request allow-list`.
 
-### Task 9: Proxy (HTTP, SSE, WebSocket), Canvas serving, internal webhooks
+### Task 9: Proxy, Canvas serving, workspace status, internal webhooks
 
 **Files:**
-- Create:
-  - `proxy/{http_proxy,ws_proxy,routes}.py`
-  - `web/canvas.py`
-  - `web/templates/starting.html`
-  - `api/internal.py`
-  - `tests/fakes/fake_workspace_app.py`
-- Test: `tests/test_proxy.py`
+- Create: `proxy/{http_proxy,ws_proxy,routes,rules}.py`, `web/canvas.py`, `web/templates/starting.html`, `api/workspace.py`, `api/internal.py`
+- Test: `tests/test_proxy.py` (real-port fake ingress and fake editor in `tests/servers.py`)
 
 **Interfaces:**
-- **Route precedence:** the gateway's own paths come first:
-  - `/healthz`, `/login`, `/logout`, `/invite/*`
-  - `/api/edition/*`, `/llm/*`, `/internal/*`, `/w/{wid}/api/automation/v1/events/*` (phase 8)
-  - `/hooks/*` (phase 7)
+- **Public app route precedence:**
+  1. `/healthz`, `/login`, `/logout`, `/invite/*`, `/api/edition/*`
+  2. the proxied paths:
+     - `/api/*`, `/sockets/*`, `/server_info`, `/alive`, `/health`, `/ready` → workspace ingress `:8000`
+     - `/vscode/*` (HTTP and WebSocket) → workspace editor `:8001`
+  3. everything else → Canvas static.
+- **HTTP proxy (`rules.py` + `http_proxy.py`):**
+  - Authenticate with `resolve_identity`. JSON API paths get 401 JSON; workspace not ready gets 503 JSON (see below).
+  - Strip hop-by-hop headers, `Cookie`, `Authorization` and `X-Session-API-Key`, then add the workspace key.
+  - Set `X-Forwarded-Host`, `X-Forwarded-Proto` and `X-Forwarded-For` from the public request.
+  - httpx with `follow_redirects=False`, read timeout `None`, `aiter_raw()` streaming; `touch` on each request.
+  - Special rules:
+    - `POST /api/auth/workspace-session` is answered by the gateway itself with 204 and never forwarded, so the workspace key cannot leak through `Set-Cookie`.
+    - Responses under `/api/conversations/{id}/workspace/` get `Content-Security-Policy: sandbox`, `X-Content-Type-Options: nosniff` and `Cross-Origin-Resource-Policy: same-origin`.
+    - `/vscode/*`: forward only `openhands_editor_*` cookies and pass their `Set-Cookie` back.
+- **WebSocket proxy (`ws_proxy.py`):**
+  - Cookie-authenticated handshakes need `check_ws_origin`.
+  - Upstream:
+    - `/sockets/*` → `ws://<ingress>/sockets/...` with the header `X-Session-API-Key`, and the first client text frame rewritten if it is `{"type":"auth",...}`;
+    - `/vscode/*` → `ws://<editor>/vscode/...` with `openhands_editor_*` cookies, `X-Forwarded-Host` and the public `Origin`, and no frame rewriting.
+  - `touch` at most once a minute while frames flow; both ends close together.
+- **Workspace readiness and Canvas (`web/canvas.py`, `api/workspace.py`):**
+  - `GET /api/edition/v1/workspace/status` returns `{status, error}`; it does not start the workspace.
+  - `POST /api/edition/v1/workspace/start` returns 202 and starts it in the background.
+  - Page loads (non-asset GETs):
+    - not signed in → 302 to `/login?returnTo=<path>`;
+    - workspace not `running` → trigger start and return `starting.html` (polls status every 2 s, reloads when running, shows errors);
+    - else `index.html` with an injected inline script, before the first `<script>`, that sets:
+      - `window.__AGENT_CANVAS_SESSION_API_KEY__="edition-session"`
+      - `window.__AGENT_CANVAS_VSCODE_BASE_PATH__="/vscode"`
+      - `window.__AGENT_CANVAS_DO_NOT_TRACK__=true` (if configured)
+      - the onboarding and consent `localStorage` keys exactly as `tests/e2e/mock-llm/utils/mock-llm-helpers.ts:93-120` sets them, only if absent
+    - Never inject `__AGENT_CANVAS_LOCK_TO_CLOUD__` or `__AGENT_CANVAS_AUTH_REQUIRED__`.
+  - Proxied API calls while the workspace is not running → 503 `{"detail":"Workspace is starting"}` with `Retry-After: 3`, and a start is triggered.
+  - `/assets/*` is served with immutable caching; nothing else is cached.
+- **Internal webhooks** (internal app):
+  - Routes: `POST /internal/workspaces/{wid}/webhooks/conversations` and `POST …/webhooks/events/{conversation_hex}`.
+  - Auth: `X-Edition-Webhook-Token` checked against the workspace's token (401 otherwise).
+  - Upsert `conversations(workspace_id=wid, id, user_id, org_id, title)`. The PK is `(workspace_id, id)`, so another workspace can never take a row over.
+  - Then `touch`.
 
-  Then the proxy takes `/api/*`, `/sockets/*` and `/vscode/*`. Everything else is Canvas static.
-- **HTTP proxy:**
-  - streams the request body upstream with httpx and streams the response back (SSE-safe, no buffering);
-  - strips the hop-by-hop headers, `Cookie`, `Authorization` and `X-Session-API-Key`;
-  - adds `X-Session-API-Key: <workspace session key>`;
-  - calls `manager.touch(ws)`;
-  - if the workspace is not running, awaits `ensure_running` for at most 30 s, else 503 `{"detail":"Workspace is starting","retry_after":5}` with `Retry-After: 5`.
-- **WebSocket proxy:**
-  - authenticates by cookie or key on the handshake;
-  - connects upstream to `ws://<ws-base>/sockets/...`, forwarding query params but replacing `session_api_key` if present;
-  - **rewrites** the first client text frame when it parses as `{"type":"auth",...}`, setting `session_api_key` to the workspace key;
-  - relays frames both ways and closes both ends together.
-- **Canvas:**
-  - serves `canvas_dir/index.html` for page routes, with an inline script injected before the first `<script>` setting:
-    - `window.__AGENT_CANVAS_SESSION_API_KEY__="edition-session"`
-    - `window.__AGENT_CANVAS_VSCODE_BASE_PATH__="/vscode"`
-    - `window.__AGENT_CANVAS_DO_NOT_TRACK__=true` when configured
-  - serves static assets with immutable caching;
-  - an unauthenticated page load redirects 302 to `/login?returnTo=<path>`;
-  - an unauthenticated `/api/*` call gets 401 JSON.
-- **Internal webhooks:**
-  - `POST /internal/workspaces/{wid}/webhooks/conversations` and `POST /internal/workspaces/{wid}/webhooks/events/{conversation_hex}`;
-  - authenticated by `X-Edition-Webhook-Token`, compared with `webhook_token_hash` (401 otherwise);
-  - upsert `conversations(id, workspace_id, user_id, org_id, title)` and `touch` the workspace;
-  - return 200 `{}`.
-
-- [ ] **Step 1: Write the failing tests** against `fake_workspace_app`: an ASGI app echoing headers, streaming SSE and a WS echo, reached through a test driver whose `internal_base_url` points at it with httpx's ASGI transport plus an in-process WS server.
-  - `test_http_proxy_swaps_credentials`: upstream sees the workspace key and no cookie or Authorization.
-  - `test_sse_streams_incrementally`
+- [ ] **Step 1: Write failing tests** against real-port fakes:
+  - `test_http_proxy_swaps_credentials_and_sets_forwarded_headers`
+  - `test_server_info_alive_health_ready_proxied`
+  - `test_sse_streams_incrementally` (measures chunk arrival over a real socket)
   - `test_ws_auth_frame_rewritten`
   - `test_ws_routes_only_to_callers_workspace`
+  - `test_ws_cookie_without_allowed_origin_rejected`
+  - `test_vscode_http_and_ws_cookie_passthrough_only_editor_cookies`
+  - `test_workspace_session_route_answered_locally`
+  - `test_workspace_files_sandboxed` (CSP sandbox and nosniff present)
   - `test_expired_session_api_401_json`
   - `test_page_load_redirects_to_login`
-  - `test_canvas_index_injection`: `edition-session` and the vscode base path are present.
-  - `test_gateway_paths_not_proxied` (`/api/edition/v1/me` stays local)
-  - `test_internal_webhook_records_conversation_owner`
+  - `test_page_load_serves_starting_until_running`
+  - `test_canvas_index_injection_and_no_lock_to_cloud`
+  - `test_api_503_while_starting`
+  - `test_internal_webhook_records_owner_and_cannot_reassign`
   - `test_internal_webhook_bad_token_401`
 - [ ] **Step 2: Run them.** Expect FAIL.
 - [ ] **Step 3: Implement.**
 - [ ] **Step 4: Run them.** Expect PASS.
-- [ ] **Step 5: Commit** with `feat(edition): workspace proxy, Canvas serving, internal webhooks`.
+- [ ] **Step 5: Commit** with `feat(edition): workspace proxy, Canvas serving, readiness, webhooks`.
 
 ### Task 10: Canvas edition UI, phase-1 scope
 
-**Files** (Canvas repo root):
+Read `.agents/skills/frontend-development/SKILL.md` and `.agents/skills/frontend-api-contracts/SKILL.md`, and the guides they reference, first.
+
+**Files:**
 - Create:
   - `src/api/edition/edition-service.api.ts`
   - `src/api/edition/edition.types.ts`
   - `src/hooks/query/use-edition-capabilities.ts`
   - `src/hooks/query/use-edition-me.ts`
-  - `src/hooks/mutation/use-edition-*.ts` (switch org, invite, update member, remove member, create/revoke API key)
+  - `src/hooks/mutation/use-edition-*.ts`
   - `src/components/features/edition/edition-org-switcher.tsx`
+  - `src/components/features/edition/edition-unauthorized-redirect.tsx`
   - `src/routes/edition-members.tsx`
   - `src/routes/edition-api-keys.tsx`
-  - `src/mocks/edition-handlers.ts` (registered in `src/mocks/handlers.ts`)
-  - fixtures in `src/fixtures/edition.ts`
+  - `src/mocks/edition-handlers.ts`, registered in `src/mocks/handlers.ts`
+  - `src/fixtures/edition.ts`
 - Modify:
-  - `src/routes.ts` (two settings child routes: `settings/members`, `settings/api-keys`)
+  - `src/routes.ts` (settings children `settings/members` and `settings/api-keys`)
   - `src/hooks/use-settings-nav-items.ts`
-  - `src/constants/settings-nav.tsx` (an `EDITION_NAV_ITEMS` group shown only with capabilities)
-  - `src/i18n/translation.json` (new keys in all locales)
-  - `src/api/no-direct-agent-server-calls.test.ts` allow-list (add the edition service, if its guard requires it)
+  - `src/constants/settings-nav.tsx` (`EDITION_NAV_ITEMS`)
+  - `src/i18n/translation.json` (every locale)
+  - `src/hooks/query/query-keys.ts`
+  - the direct-call guard allow-list in `src/api/no-direct-agent-server-calls.test.ts`, if required
 - Test:
   - `__tests__/api/edition/edition-service.test.ts`
   - `__tests__/hooks/query/use-edition-capabilities.test.tsx`
   - `__tests__/routes/edition-members.test.tsx`
-  - `__tests__/hooks/use-settings-nav-items.test.tsx` (extend)
+  - `__tests__/routes/edition-api-keys.test.tsx`
+  - `__tests__/components/features/edition/edition-org-switcher.test.tsx`
+  - extend `__tests__/hooks/use-settings-nav-items.test.tsx`
 
 **Interfaces:**
-- `EDITION_API_PREFIX = "/api/edition/v1"`. Calls are same-origin `fetch` with `credentials: "same-origin"` and the header `X-Requested-With: openhands-edition`.
+- `EDITION_API_PREFIX = "/api/edition/v1"`. Same-origin `fetch` with `credentials: "same-origin"` and `X-Requested-With: openhands-edition`.
 - `useEditionCapabilities()`:
-  - a `404`, a non-JSON body or a network error means "not an edition";
-  - cached for the session;
-  - query key from `query-keys.ts` helpers.
-- Nav items are shown only when capabilities are present and `/me` grants the permission:
-  - Members: `members.view`, editing with `members.manage`;
-  - API keys: everyone.
-- Org switcher: in the settings sidebar header and the user menu. Switching calls `POST /session/active-org`, then `window.location.reload()`.
-- Read the frontend-development and frontend-api-contracts skills first.
+  - any non-2xx, non-JSON or error means "not an edition";
+  - `meta.disableToast`, no retry, cached for the session.
+- `EditionUnauthorizedRedirect`: mounted only when capabilities exist. It listens for 401 responses from the edition and workspace APIs and sends the browser to `/login?returnTo=<current path>`.
+- Nav items appear only with capabilities. Members needs `members.view`; editing it needs `members.manage`. API keys are available to everyone.
+- The org switcher sits in the settings sidebar header. It calls `POST /session/active-org`, then `window.location.assign("/")`.
 
-- [ ] **Step 1: Write the failing tests:**
-  - `edition capabilities absent → no edition nav items` (non-edition Canvas unchanged)
-  - `capabilities present + members.view → Members item listed`
-  - `members page lists, invites (invite URL shown once), changes role, shows 409 last-owner error`
-  - `api keys page shows key once`
-  - `org switcher posts and reloads`
-- [ ] **Step 2: Run** `npx vitest run <files>`. Expect FAIL.
-- [ ] **Step 3: Implement.** Add i18n keys in every locale, then run `npm run make-i18n`.
-- [ ] **Step 4: Run** `npm run lint && npm test && npm run build && npm run build:lib && node scripts/check-translation-completeness.cjs`. Expect PASS. The 2 pre-existing static-server MARS timeouts are allowed and documented.
+- [ ] **Step 1: Write failing tests:**
+  - no capabilities → no edition nav items, and the non-edition Canvas is unchanged;
+  - capabilities with `members.view` → Members listed;
+  - the Members page lists members, invites (invite URL shown once), changes a role, shows the 409 last-owner error, and has no owner controls for admins;
+  - the API keys page shows the key once;
+  - the switcher posts, then navigates to `/`;
+  - a 401 from the edition API redirects to login.
+- [ ] **Step 2: Run them.** Expect FAIL.
+- [ ] **Step 3: Implement.** Add i18n keys for all locales, then run `npm run make-i18n`.
+- [ ] **Step 4: Run** `npm run lint && npm test && npm run build && npm run build:lib && node scripts/check-translation-completeness.cjs`. Expect PASS, apart from the known MARS timeouts.
 - [ ] **Step 5: Commit** with `feat(edition): Canvas org switcher, members and API keys screens`.
 
-### Task 11: End-to-end harness and phase-1 scenarios
+### Task 11: End-to-end harness, phase-1 scenarios, CI, docs
 
 **Files:**
 - Create:
-  - `edition/gateway/Dockerfile` (multi-stage: Node 24 builds Canvas with `npm ci && npm run build`; then a Python 3.13 slim runtime with the gateway and the `build/` copied into `canvas_dir`)
-  - `edition/e2e/docker-compose.e2e.yml` (services: `postgres`, `mock-llm`, `gateway`; the gateway mounts `/var/run/docker.sock` and joins a `control` network)
-  - `edition/e2e/run.sh`
+  - `edition/gateway/Dockerfile`. A Node 24 stage builds Canvas with `VITE_WORKING_DIR=/home/openhands/.openhands/agent-canvas/workspaces`, as `docker/Dockerfile` does, and `npm run build`. A `python:3.13-slim` stage runs `python -m edition_gateway` with `canvas_dir=/opt/canvas`.
+  - `edition/e2e/docker-compose.e2e.yml`. Services: `postgres`, `mock-llm`, `gateway`. The gateway mounts `docker.sock` and sets `EDITION_GATEWAY_CONTAINER` to its own container name.
+  - `edition/e2e/run.sh`. It cleans up by label `edition.managed=true` before and after the run.
   - `edition/e2e/pytest/test_phase1_api.py`
-  - `edition/e2e/playwright/phase1.spec.ts`
-  - `edition/e2e/playwright.config.ts`
-- The mock LLM is this repo's `tests/e2e/mock-llm/scripts/mock-llm-server.py`, run in a `python:3.13-slim` container with `openhands-sdk==1.65.0` installed. Its trajectory replies `MOCK_LLM_E2E_REPLY_OK`.
+  - `edition/e2e/playwright.config.ts` (`testMatch: "**/*.e2e.ts"`)
+  - `edition/e2e/playwright/phase1.e2e.ts`
+  - `.github/workflows/edition-gateway.yml` (uv pytest and ruff; actions pinned to the same refs this repo's other workflows use)
+  - `edition/README.md`
+  - `edition/gateway/README.md`
+- Modify: `tests/e2e/mock-llm/scripts/mock-llm-server.py`. Add `--host` (default `127.0.0.1`, so existing users are unchanged). The compose service runs it with `--host 0.0.0.0` in `python:3.13-slim` with `openhands-sdk==1.65.0`.
 
-**Scenarios:**
-1. **API (pytest + httpx):**
+**Scenarios.** Chats run **sequentially**, and the test calls `POST /admin/reset` on the mock LLM before each person's chat.
+
+1. **API** (pytest + httpx):
    - the bootstrap admin logs in;
-   - sets the org LLM default to `openai/mock` at `http://mock-llm:9999/v1`;
+   - sets the org LLM default (`openai/mock` at `http://mock-llm:9999/v1`, key `mock`);
    - invites Bob, who accepts and logs in;
-   - each starts a conversation through the proxy (`POST /api/conversations` with the agent-server body Canvas sends) and waits for the reply;
-   - each `GET /api/conversations/search` lists only their own;
+   - each person starts a conversation through the proxy, using the agent-server body Canvas sends, and waits for the mock reply token;
+   - each person's `GET /api/conversations/search` lists only their own;
    - Bob's `GET /api/conversations/<alice_id>` → 404;
-   - the gateway DB `conversations` table has the right owners;
-   - two workspace containers exist, each with its own network.
-2. **Browser (Playwright, Chromium):**
-   - Alice and Bob in separate contexts log in and see Canvas load;
+   - the gateway's `conversations` rows have the right owners;
+   - two workspace containers exist, each on its own network, and neither can reach the other (`docker exec` curl to the other's IP fails).
+2. **Browser** (Playwright, Chromium):
+   - Alice and Bob in separate contexts log in, see the starting page, then Canvas;
    - each starts a chat from the home input and sees the mock reply;
-   - the conversation panel of each shows only their chat;
-   - Alice opens Settings → Members and changes Bob's role;
-   - Bob's Members page shows no edit controls.
+   - each conversation list shows only their own chat;
+   - Alice changes Bob's role in Settings → Members;
+   - Bob's Members page has no edit controls.
 
 - [ ] **Step 1: Write the scenarios.**
-- [ ] **Step 2: Run** `edition/e2e/run.sh phase1`. It builds the images, `up --wait`s, runs pytest, then Playwright, then `down -v`. Expect FAIL until the earlier tasks are complete. Fix any defect in the owning task's files, with a regression test added there.
-- [ ] **Step 3: Run it again.** Expect all PASS. Save the Playwright trace and logs under `edition/e2e/.state/` (gitignored), and screenshots for the report under `edition/e2e/evidence/phase1/` (committed, small PNGs).
-- [ ] **Step 4: Write** `edition/README.md` (quickstart: install, first admin, invite, set LLM) and `edition/gateway/README.md` (dev setup, tests).
-- [ ] **Step 5: Commit** with `test(edition): phase 1 end-to-end harness and scenarios`, then push: `git push -u origin claude/stoic-edison-6w7cqy`.
+- [ ] **Step 2: Run** `edition/e2e/run.sh phase1`. Fix defects in the owning task's files, and add a regression test there for each.
+- [ ] **Step 3: Rerun.** Expect all PASS. Keep traces and logs in `edition/e2e/.state/` (ignored by git) and small screenshots in `edition/e2e/evidence/phase1/` (committed).
+- [ ] **Step 4: Write the READMEs:** a quickstart (install, first admin, invite, set LLM) and the gateway dev and test guide.
+- [ ] **Step 5: Commit** with `test(edition): phase 1 end-to-end harness, scenarios, CI, docs`, then `git push origin claude/stoic-edison-6w7cqy`.

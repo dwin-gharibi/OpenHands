@@ -112,11 +112,13 @@ their official releases.
             │  /login /sso /logout          sign-in, sessions, SSO              │
             │  /api/edition/v1/*            orgs, teams, RBAC, admin, sharing,  │
             │                               budgets, bots, audit, capabilities  │
-            │  /llm/v1/*                    LLM gateway (workspaces only)       │
             │  /hooks/*                     bot webhooks                        │
             │  /w/{workspace}/api/automation/v1/events/*   automation webhooks  │
-            │  /api/* /sockets/* /vscode/*  → proxy to the person's workspace   │
+            │  /api/* /sockets/* /server_info /alive /health /ready             │
+            │        → workspace ingress :8000;  /vscode/* → editor :8001       │
             │  /  (Canvas static, edition build)                                │
+            │ internal listener (workspace networks only):                      │
+            │  /llm/v1/*  LLM gateway       /internal/*  workspace webhooks     │
             └──────┬─────────────────────────────┬─────────────────────────────┘
           Postgres │                             │ Docker / Kubernetes API
                    │        ┌────────────────────▼─────────────────────┐
@@ -219,12 +221,22 @@ group "eng-leads"    → teams ["Platform"] as team_admin
 ## 7. Workspaces (per-person separation)
 
 - **What a workspace is:** one per (person, org). It runs the official image with:
-  - `LOCAL_BACKEND_API_KEY` set to a random per-workspace session key, kept only in
-    the gateway (encrypted);
-  - `AUTOMATION_BASE_URL` set to `<public>/w/<workspace_id>`;
-  - Agent Server webhooks pointed at the gateway's internal endpoint, with a
+  - `OH_SESSION_API_KEYS_0` and `LOCAL_BACKEND_API_KEY` set to a random
+    per-workspace session key, stored encrypted in the gateway.
+    - The pinned 1.47.0 image ignores `LOCAL_BACKEND_API_KEY` on its own
+      (OpenHands/OpenHands#17763; fixed in this fork's `docker/entrypoint.sh`).
+    - The key reaches the person's own browser only through the editor's
+      `tkn` URL. That is accepted, because the workspace is reachable only
+      through the gateway, which replaces client credentials anyway.
+  - `DO_NOT_TRACK=1`;
+  - Agent Server webhooks pointed at the gateway's internal listener, with a
     per-workspace token, for chat ownership, bot replies and activity;
-  - a volume for `~/.openhands` and the workspace files.
+  - named volumes for `/home/openhands/.openhands` (settings, secrets, chats,
+    automations, project checkouts under `agent-canvas/workspaces`) and
+    `/projects`.
+  - `AUTOMATION_BASE_URL` stays at the image default in phase 1. Phase 8 serves
+    public automation webhooks at `/w/<id>/api/automation/v1/events/*` and
+    rewrites them to the workspace.
 - **Lifecycle:**
   - created on first use;
   - started on demand, with a "starting your workspace" page;
@@ -234,9 +246,11 @@ group "eng-leads"    → teams ["Platform"] as team_admin
 - **LLM setup:** at start and whenever the org's model catalog changes, the gateway
   upserts LLM profiles in the workspace through the Agent Server's profiles API.
   - The model is `litellm_proxy/<alias>`.
-  - The base URL is the gateway `/llm`.
-  - The key is the workspace's LLM key.
+  - The base URL is the gateway's internal `/llm`.
+  - The key is the workspace's stable LLM key, rotated only on a workspace reset.
   - The org's default model becomes the active profile.
+  - The agent profile `default` is pointed at it, so a chat never starts with a
+    dangling profile reference.
 - **Docker hardening:**
   - `cap_drop=ALL` with a minimal `cap_add`, verified against the image;
   - `no-new-privileges`, unless the org allows `sudo`;
@@ -256,12 +270,26 @@ group "eng-leads"    → teams ["Platform"] as team_admin
 
 ## 8. Gateway proxy
 
-- **Routes:** `/api/*` (except `/api/edition/*`), `/sockets/*` and `/vscode/*` are
-  forwarded to the active workspace. HTTP, SSE and WebSocket are all supported.
+- **Routes:**
+  - `/api/*` (except `/api/edition/*`), `/sockets/*`, `/server_info`, `/alive`,
+    `/health` and `/ready` go to the workspace's own ingress on `:8000`, which
+    appends `runtime_services` to `/server_info`.
+  - `/vscode/*` goes to the editor on `:8001`.
+  - HTTP, SSE and WebSocket are all supported.
+  - `/llm/*` and `/internal/*` exist only on the internal listener, which only
+    workspace networks can reach.
 - **Credentials:**
-  - Client `X-Session-API-Key`, `Authorization` and cookies are removed.
+  - Client `X-Session-API-Key`, `Authorization` and cookies are removed. Only
+    `openhands_editor_*` cookies pass, and only on `/vscode`.
   - The workspace session key is added.
   - The first WebSocket auth frame is rewritten.
+  - `POST /api/auth/workspace-session` is answered by the gateway itself, so the
+    workspace key never comes back in a `Set-Cookie`.
+- **Untrusted workspace files** (`/api/conversations/{id}/workspace/*`) are served
+  with `Content-Security-Policy: sandbox` and `nosniff`. Agent-written HTML then
+  cannot act as the signed-in person.
+- **Cold start:** page loads show a "starting your workspace" page until the
+  workspace is running. Canvas therefore never sees an unreachable backend.
 - **Writes:** cookie-authenticated writes need a same-origin `Origin` and the
   `X-Session-API-Key` header, so cross-site requests are blocked.
 - **Org policy without personal LLM keys:** writes that would set an LLM
@@ -317,6 +345,9 @@ The key is per workspace, so it maps to (person, org).
 - The agent stops without retrying. The message names the scope.
 - `<scope>` follows Canvas's existing banner pattern (`User=… in Team=<org>`,
   `Team=<org>`), plus `OrgTeam=<team> in Team=<org>` for team budgets.
+- Canvas's current banner matches only the first two patterns, and only for
+  Cloud backends (it reads the Cloud `budgets/me`). The edition adds its own
+  budget query and teaches the banner the team pattern (phase 4).
 
 **Budgets:**
 
@@ -385,7 +416,11 @@ in and confirm. GitLab and Jira can also link by verified email if the admin all
   automations run in their workspace, as them, on their budget.
 - The gateway routes `/api/automation/*` like the rest of the API.
 - Public webhook deliveries reach `/w/<workspace_id>/api/automation/v1/events/...`
-  without a session. The automation service checks the signature itself.
+  without a session.
+  - The gateway forwards them to that workspace's `/api/automation/v1/events/...`,
+    where the automation service checks the signature.
+  - The gateway rewrites the `webhook_url` the service returns into this public
+    form.
 - Workspaces with enabled schedules stay running, so cron automations fire.
 
 ## 13. Canvas (this fork)
@@ -452,7 +487,8 @@ phase starts.
 1. **Gateway core:**
    - users, orgs, org roles, sessions, password sign-in, first-admin bootstrap,
      invitations, API keys, audit log;
-   - Docker workspaces and the proxy, with separate chats per person;
+   - Docker workspaces on per-workspace networks, idle stop, the proxy, separate
+     chats per person, an internal pass-through LLM gateway;
    - Canvas served by the gateway, plus the capabilities endpoint, org switcher,
      Members screen;
    - E2E: two people sign in, each gets their own workspace, and each sees only their
@@ -468,8 +504,11 @@ phase starts.
    - E2E in which a budget stops an agent.
 5. **Sharing:** people, team, org, public link; read-only view; "continue in my own chat".
    E2E.
-6. **Isolation hardening:** container flags, per-workspace networks, idle lifecycle.
-   E2E proving workspaces cannot reach each other or Postgres.
+6. **Isolation hardening:**
+   - container flags (capabilities, no-new-privileges unless `sudo` is allowed,
+     limits);
+   - an optional separate origin for workspace files and the editor;
+   - E2E proving workspaces cannot reach each other or Postgres.
 7. **Bots:** Telegram, Zulip, Slack, GitLab, Jira, identity linking, the Bots screen.
    E2E against stand-in APIs.
 8. **Automations end to end:** schedules and webhook routes per workspace. E2E.
