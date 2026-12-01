@@ -61,7 +61,6 @@ async def test_internal_paths_not_on_public_app(client):
 
 async def test_apps_share_state_hook(public_app):
     gw = public_app.state.gateway
-    assert gw.crypto is None
     assert await gw.on_llm_default_changed("org") is None
 
 

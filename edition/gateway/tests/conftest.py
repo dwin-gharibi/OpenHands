@@ -9,7 +9,7 @@ from edition_gateway.settings import EditionSettings
 def settings(tmp_path) -> EditionSettings:
     return EditionSettings(
         public_url="http://testserver",
-        secret_key="test-secret-key-0123456789abcdef0123456789abcdef",
+        secret_key="BwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyAhIiMkJSY=",
         database_url=f"sqlite+aiosqlite:///{tmp_path / 'gateway.db'}",
     )
 

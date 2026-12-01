@@ -1,8 +1,10 @@
+import base64
+import binascii
 from functools import lru_cache
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from pydantic import AnyHttpUrl, SecretStr, model_validator
+from pydantic import AnyHttpUrl, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -13,6 +15,19 @@ def _default_gateway_container() -> str | None:
     if Path("/.dockerenv").exists():
         return os.environ.get("HOSTNAME")
     return None
+
+
+def _decode_secret_key(raw: str) -> bytes:
+    """Decode standard or URL-safe base64 (padding optional); require >= 32 bytes."""
+    text = raw.strip()
+    padded = text + "=" * (-len(text) % 4)
+    try:
+        key = base64.b64decode(padded.replace("-", "+").replace("_", "/"), validate=True)
+    except (binascii.Error, ValueError):
+        raise ValueError("EDITION_SECRET_KEY must be base64-encoded") from None
+    if len(key) < 32:
+        raise ValueError("EDITION_SECRET_KEY must decode to at least 32 bytes")
+    return key
 
 
 class EditionSettings(BaseSettings):
@@ -49,6 +64,15 @@ class EditionSettings(BaseSettings):
     session_ttl_s: int = 604800
     session_idle_s: int = 86400
     do_not_track: bool = True
+
+    @field_validator("secret_key")
+    @classmethod
+    def _validate_secret_key(cls, value: SecretStr) -> SecretStr:
+        _decode_secret_key(value.get_secret_value())
+        return value
+
+    def secret_key_bytes(self) -> bytes:
+        return _decode_secret_key(self.secret_key.get_secret_value())
 
     @model_validator(mode="after")
     def _derive_defaults(self) -> "EditionSettings":

@@ -6,6 +6,7 @@ from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 from .db.migrate import run_migrations_async
 from .db.session import create_engine, create_sessionmaker
+from .security.crypto import Crypto
 from .settings import EditionSettings, get_settings
 
 
@@ -23,7 +24,7 @@ class GatewayState:
         self.migrated = migrated
         self.engine: AsyncEngine | None = None
         self.sessionmaker: async_sessionmaker[AsyncSession] | None = None
-        self.crypto = None  # set by the security task
+        self.crypto: Crypto = Crypto(settings.secret_key_bytes())
         self._users = 0
 
     async def start(self) -> None:
