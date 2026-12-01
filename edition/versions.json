@@ -1,0 +1,1 @@
+{"workspace_image":"ghcr.io/openhands/agent-canvas:1.47.0","workspace_image_source_commit":"02f5e03","agent_server_version":"1.65.0","upstream_refs":{"software-agent-sdk":"c7669f498e680c8f5c430bab19ce0b2b8f2dc895","automation":"61051caa62c58b6706bcb94dfdad38a679d1311f","extensions":"8a97e9b908611c9f79ff150ff5ff7a3951602908"}}
