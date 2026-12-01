@@ -199,6 +199,25 @@ async def test_session_idle_and_absolute_expiry(db, now, settings):
     assert await sessions.authenticate("unknown") is None
 
 
+async def test_suspended_user_credentials_only_on_request_and_untouched(db, now, settings):
+    users, keys = UserService(db), ApiKeyService(db)
+    sessions = SessionService(db, settings.session_ttl_s, settings.session_idle_s)
+    u = await users.create("u@x.com")
+    session, raw_session = await sessions.create(u, None, None)
+    key, raw_key = await keys.create(u, "k")
+    await users.set_status(u, "suspended")
+    now(hours=1)
+
+    assert await sessions.authenticate(raw_session) is None
+    assert await keys.authenticate(raw_key) is None
+    # Returned on request so the caller can say why it refuses them, but a suspended
+    # user's attempts neither extend the session nor count as key use.
+    assert await sessions.authenticate(raw_session, allow_suspended_user=True) is session
+    assert await keys.authenticate(raw_key, allow_suspended_user=True) is key
+    assert session.last_seen_at == T0
+    assert key.last_used_at is None
+
+
 async def test_audit_record_persists(db):
     users = UserService(db)
     u = await users.create("u@x.com")

@@ -34,7 +34,12 @@ class ApiKeyService:
         await self.db.flush()
         return key, format_api_key(key_id, secret)
 
-    async def authenticate(self, raw: str) -> ApiKey | None:
+    async def authenticate(self, raw: str, *, allow_suspended_user: bool = False) -> ApiKey | None:
+        """Valid key or None. Touches last_used_at.
+
+        A suspended owner's key is None, unless ``allow_suspended_user``: then it is returned
+        untouched so the caller can refuse it with its own error.
+        """
         parsed = parse_api_key(raw)
         if parsed is None:
             return None
@@ -48,8 +53,10 @@ class ApiKeyService:
         if key.expires_at is not None and clock.as_utc(key.expires_at) <= now:
             return None
         owner = await self.db.get(User, key.user_id)
-        if owner is None or owner.status != "active":
+        if owner is None:
             return None
+        if owner.status != "active":
+            return key if allow_suspended_user else None
         key.last_used_at = now
         await self.db.flush()
         return key

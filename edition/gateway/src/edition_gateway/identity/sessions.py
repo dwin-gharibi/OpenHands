@@ -31,8 +31,12 @@ class SessionService:
         await self.db.flush()
         return session, raw
 
-    async def authenticate(self, raw: str) -> Session | None:
-        """Valid session (sliding idle window, absolute cap) or None. Touches last_seen_at."""
+    async def authenticate(self, raw: str, *, allow_suspended_user: bool = False) -> Session | None:
+        """Valid session (sliding idle window, absolute cap) or None. Touches last_seen_at.
+
+        A suspended user's session is None, unless ``allow_suspended_user``: then it is
+        returned untouched so the caller can refuse it with its own error.
+        """
         token_hash = hash_token(raw)
         result = await self.db.execute(select(Session).where(Session.token_hash == token_hash))
         session = result.scalar_one_or_none()
@@ -46,8 +50,10 @@ class SessionService:
         if clock.as_utc(session.last_seen_at) + self.idle <= now:
             return None
         user = await self.db.get(User, session.user_id)
-        if user is None or user.status != "active":
+        if user is None:
             return None
+        if user.status != "active":
+            return session if allow_suspended_user else None
         session.last_seen_at = now
         await self.db.flush()
         return session
