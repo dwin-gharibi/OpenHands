@@ -31,7 +31,9 @@ def _decode_secret_key(raw: str) -> bytes:
 
 
 class EditionSettings(BaseSettings):
-    model_config = SettingsConfigDict(env_prefix="EDITION_", extra="ignore")
+    model_config = SettingsConfigDict(
+        env_prefix="EDITION_", extra="ignore", hide_input_in_errors=True
+    )
 
     public_url: AnyHttpUrl
     secret_key: SecretStr

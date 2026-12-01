@@ -78,3 +78,13 @@ def test_secret_key_must_be_base64_32_bytes(tmp_path):
 async def test_gateway_state_has_crypto(public_app):
     crypto = public_app.state.gateway.crypto
     assert crypto.decrypt(crypto.encrypt("x")) == "x"
+
+
+@pytest.mark.parametrize(
+    "bad", [base64.b64encode(b"short-but-real-secret").decode(), "not base64 secret !!"]
+)
+def test_invalid_secret_key_is_not_echoed_in_error(tmp_path, bad):
+    with pytest.raises(ValidationError) as exc:
+        _settings(tmp_path, bad)
+    assert bad not in str(exc.value)
+    assert "input_value" not in str(exc.value)
