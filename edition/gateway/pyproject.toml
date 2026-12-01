@@ -47,3 +47,5 @@ asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
 testpaths = ["tests"]
 markers = ["docker: tests that need a Docker daemon"]
+# Real-Docker tests run only when selected: uv run pytest -q -m docker tests/integration
+addopts = "-m 'not docker'"

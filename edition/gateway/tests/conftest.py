@@ -6,8 +6,9 @@ import pytest
 from sqlalchemy.engine import make_url
 from sqlalchemy.ext.asyncio import create_async_engine
 
-from edition_gateway.app import create_internal_app, create_public_app
+from edition_gateway.app import GatewayState, create_internal_app, create_public_app
 from edition_gateway.settings import EditionSettings
+from fakes import FakeDriver, FakeIngress
 
 
 @pytest.fixture
@@ -39,15 +40,33 @@ def settings(database_url) -> EditionSettings:
 
 
 @pytest.fixture
-async def public_app(settings):
-    app = create_public_app(settings)
+def driver() -> FakeDriver:
+    return FakeDriver()
+
+
+@pytest.fixture
+def ingress() -> FakeIngress:
+    return FakeIngress()
+
+
+@pytest.fixture
+def gateway(settings, driver, ingress) -> GatewayState:
+    """The state both apps share, with in-memory workspaces: unit tests never need Docker."""
+    state = GatewayState(settings, driver=driver, ingress_transport=ingress.transport)
+    state.workspaces.poll_interval_s = 0.01
+    return state
+
+
+@pytest.fixture
+async def public_app(settings, gateway):
+    app = create_public_app(settings, gateway)
     async with app.router.lifespan_context(app):
         yield app
 
 
 @pytest.fixture
-async def internal_app(settings):
-    app = create_internal_app(settings)
+async def internal_app(settings, gateway):
+    app = create_internal_app(settings, gateway)
     async with app.router.lifespan_context(app):
         yield app
 

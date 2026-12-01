@@ -1,5 +1,6 @@
 """Orgs, members and invitations."""
 
+import logging
 from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
@@ -37,11 +38,23 @@ from .common import (
     org_json,
 )
 
+log = logging.getLogger("edition.api")
+
 router = APIRouter(prefix=PREFIX)
 
 P = OrgPermission
 Role = Literal["owner", "admin", "member"]
 MemberStatus = Literal["active", "suspended"]
+
+
+async def _access_changed(request: Request, db: AsyncSession, org_id: str) -> None:
+    """Commit, then stop the workspaces of anyone who lost access in the org. A hook failure is
+    logged; the change stays and the request succeeds."""
+    await db.commit()
+    try:
+        await request.app.state.gateway.on_access_changed(org_id)
+    except Exception:
+        log.exception("on_access_changed failed for org %s", org_id)
 
 
 def _owner_guard(identity: RequestIdentity) -> None:
@@ -165,7 +178,10 @@ async def patch_org(
 
 @router.delete("/orgs/{org_id}", status_code=204)
 async def delete_org(
-    org_id: str, identity: Annotated[RequestIdentity, Depends(require(P.ORG_DELETE))], db: Db
+    org_id: str,
+    request: Request,
+    identity: Annotated[RequestIdentity, Depends(require(P.ORG_DELETE))],
+    db: Db,
 ) -> Response:
     org = await _org(db, org_id)
     # Audit rows keep their org id (no foreign key) so the trail outlives the org.
@@ -178,6 +194,9 @@ async def delete_org(
         target_id=org.id,
         details={"name": org.name},
     )
+    workspace_ids = list(
+        (await db.execute(select(Workspace.id).where(Workspace.org_id == org.id))).scalars()
+    )
     await db.execute(delete(Conversation).where(Conversation.org_id == org.id))
     await db.execute(delete(Workspace).where(Workspace.org_id == org.id))
     await db.execute(delete(ApiKey).where(ApiKey.org_id == org.id))
@@ -188,7 +207,13 @@ async def delete_org(
         update(Session).where(Session.active_org_id == org.id).values(active_org_id=None)
     )
     await db.delete(org)
-    await db.flush()
+    # Commit before the hook: removing the workspaces' containers and volumes must never run
+    # for a deletion that did not happen, and a failure there must not undo it.
+    await db.commit()
+    try:
+        await request.app.state.gateway.on_org_deleted(workspace_ids)
+    except Exception:
+        log.exception("on_org_deleted failed for org %s", org_id)
     return Response(status_code=204)
 
 
@@ -217,6 +242,7 @@ async def set_org_status(org_id: str, body: OrgStatusBody, request: Request, db:
         target_id=org.id,
         details={"from": previous, "to": body.status},
     )
+    await _access_changed(request, db, org_id)
     return org_json(org)
 
 
@@ -286,6 +312,7 @@ async def patch_member(
     org_id: str,
     uid: str,
     body: MemberPatch,
+    request: Request,
     identity: Annotated[RequestIdentity, Depends(require(P.MEMBERS_MANAGE))],
     db: Db,
 ) -> dict:
@@ -325,6 +352,7 @@ async def patch_member(
             target_id=uid,
             details={"from": old_status, "to": member.status},
         )
+        await _access_changed(request, db, org_id)
     return _member_json(member, user)
 
 
@@ -332,6 +360,7 @@ async def patch_member(
 async def remove_member(
     org_id: str,
     uid: str,
+    request: Request,
     identity: Annotated[RequestIdentity, Depends(current_identity)],
     db: Db,
 ) -> Response:
@@ -360,6 +389,7 @@ async def remove_member(
         target_id=uid,
         details={"role": member.role, "self": uid == identity.user.id},
     )
+    await _access_changed(request, db, org_id)
     return Response(status_code=204)
 
 
