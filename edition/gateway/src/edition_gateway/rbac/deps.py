@@ -13,7 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..db.session import get_db
 from .csrf import enforce_csrf_json
-from .identity import RequestIdentity, resolve_identity
+from .identity import RequestIdentity, UserSuspendedError, resolve_identity
 from .permissions import OrgPermission
 
 NOT_AUTHENTICATED = "Not authenticated"
@@ -24,34 +24,29 @@ _STATE_KEY = "edition_identity"
 async def optional_identity(
     request: Request, db: Annotated[AsyncSession, Depends(get_db)]
 ) -> RequestIdentity | None:
-    """The caller's identity or None, resolved once per request (cached on ``request.state``).
+    """The caller's identity, or None: for pages that also work signed out (sign-in, invites).
 
-    Does not check CSRF: a route taking unsafe methods with it (the sign-in and invitation
-    forms) must call ``enforce_csrf_form`` or ``enforce_csrf_json`` itself.
+    A suspended person counts as signed out here (None, not 403), so those pages still render
+    and can replace the cookie. Other refusals, such as an explicitly named org the caller may
+    not use, still raise 403. No CSRF check: a route taking unsafe methods with it must call
+    ``enforce_csrf_form`` or ``enforce_csrf_json`` itself. Sign-out should not resolve the
+    caller at all; it uses ``revoke_session_cookie``.
     """
     try:
-        return getattr(request.state, _STATE_KEY)
-    except AttributeError:
-        pass
-    identity = await resolve_identity(
-        request,
-        db,
-        request.app.state.gateway.settings,
-        org_id=request.path_params.get(ORG_PATH_PARAM),
-    )
-    setattr(request.state, _STATE_KEY, identity)
-    return identity
+        return await _cached_identity(request, db)
+    except UserSuspendedError:
+        return None
 
 
 async def current_identity(
-    request: Request,
-    identity: Annotated[RequestIdentity | None, Depends(optional_identity)],
+    request: Request, db: Annotated[AsyncSession, Depends(get_db)]
 ) -> RequestIdentity:
-    """The caller's identity: 401 without one.
+    """The caller's identity: 401 without one, 403 for a suspended person.
 
     Cookie-authenticated unsafe requests must also pass ``enforce_csrf_json`` (403 otherwise),
     so JSON API routes are protected without further code.
     """
+    identity = await _cached_identity(request, db)
     if identity is None:
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, NOT_AUTHENTICATED)
     enforce_csrf_json(request, identity)
@@ -69,3 +64,21 @@ def require(permission: OrgPermission) -> Callable[..., Awaitable[RequestIdentit
         return identity
 
     return dependency
+
+
+async def _cached_identity(request: Request, db: AsyncSession) -> RequestIdentity | None:
+    """``resolve_identity`` once per request and route org, cached on ``request.state``.
+
+    The cache is keyed by the route's ``org_id``, so an identity resolved before routing (e.g.
+    in a middleware, which has no path parameters yet) is never reused for a route acting on an
+    org. Refusals (403) are not cached.
+    """
+    org_id = request.path_params.get(ORG_PATH_PARAM)
+    cached = getattr(request.state, _STATE_KEY, None)
+    if cached is not None and cached[0] == org_id:
+        return cached[1]
+    identity = await resolve_identity(
+        request, db, request.app.state.gateway.settings, org_id=org_id
+    )
+    setattr(request.state, _STATE_KEY, (org_id, identity))
+    return identity

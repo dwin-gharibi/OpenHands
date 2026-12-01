@@ -7,15 +7,20 @@ from typing import Annotated
 
 import pytest
 from fastapi import APIRouter, Depends, Request, WebSocket
+from sqlalchemy.ext.asyncio import AsyncSession
 
-from edition_gateway.db.session import session_scope
+from edition_gateway.db.session import get_db, session_scope
 from edition_gateway.identity.api_keys import ApiKeyService
 from edition_gateway.identity.orgs import OrgService
 from edition_gateway.identity.sessions import SessionService
 from edition_gateway.identity.users import UserService
 from edition_gateway.rbac.csrf import enforce_csrf_form, enforce_ws_origin, normalize_origin
 from edition_gateway.rbac.deps import current_identity, optional_identity, require
-from edition_gateway.rbac.identity import RequestIdentity, resolve_identity
+from edition_gateway.rbac.identity import (
+    RequestIdentity,
+    resolve_identity,
+    revoke_session_cookie,
+)
 from edition_gateway.rbac.permissions import ORG_ROLE_PERMISSIONS, OrgPermission
 
 ALLOWED_ORIGIN = "http://testserver"  # settings.allowed_origins defaults to the public URL origin
@@ -92,6 +97,17 @@ async def form_post(
 ) -> dict:
     enforce_csrf_form(request, identity)
     return {"ok": True}
+
+
+@router.post("/logout")
+async def logout(request: Request, db: Annotated[AsyncSession, Depends(get_db)]) -> dict:
+    revoked = await revoke_session_cookie(request, db, request.app.state.gateway.settings)
+    return {"revoked": len(revoked)}
+
+
+@router.get("/maybe")
+async def maybe(identity: Annotated[RequestIdentity | None, Depends(optional_identity)]) -> dict:
+    return {"user": identity.user.email if identity else None}
 
 
 @router.get("/twice")
@@ -285,19 +301,72 @@ async def test_suspended_org_403(api, db, settings):
     acme = await orgs.create("Acme", alice)
     session = await new_session(db, settings, alice, acme)
     key = await new_key(db, alice)
+    acme_key = await new_key(db, alice, org=acme)
     root = await users.create("root@x.com", is_instance_admin=True)
     root_key = await new_key(db, root)
     acme.status = "suspended"
     await db.commit()
 
-    for headers in (
-        cookie(session),
-        {**bearer(key), "X-Org-Id": acme.id},
-        {**bearer(root_key), "X-Org-Id": acme.id},  # instance admins too
+    # An explicitly named org: X-Org-Id, the key's bound org, the route's org.
+    # (The session's own active org falls back instead; see the tests below.)
+    for path, headers in (
+        ("/t/whoami", {**cookie(session), "X-Org-Id": acme.id}),
+        ("/t/whoami", {**bearer(key), "X-Org-Id": acme.id}),
+        ("/t/whoami", {**bearer(root_key), "X-Org-Id": acme.id}),  # instance admins too
+        ("/t/whoami", bearer(acme_key)),
+        (f"/t/orgs/{acme.id}/manage-members", cookie(session)),
     ):
-        r = await api.get("/t/whoami", headers=headers)
+        r = await api.get(path, headers=headers)
         assert r.status_code == 403
         assert r.json() == {"detail": "Organization is suspended"}
+
+
+async def test_suspended_active_org_falls_back_to_other_membership(api, db, settings):
+    users, orgs = UserService(db), OrgService(db)
+    owner = await users.create("owner@x.com")
+    alice = await users.create("alice@x.com")
+    acme, beta, gamma = [await orgs.create(name, owner) for name in ("Acme", "Beta", "Gamma")]
+    await orgs.add_member(acme, alice, "member")
+    await orgs.add_member(beta, alice, "member")
+    await orgs.add_member(gamma, alice, "admin")
+    in_acme = await new_session(db, settings, alice, acme)
+    in_beta = await new_session(db, settings, alice, beta)
+    acme.status = "suspended"  # the org itself
+    await orgs.set_member_status(beta, alice, "suspended")  # only her membership
+    await db.commit()
+
+    for session in (in_acme, in_beta):
+        r = await api.get("/t/whoami", headers=cookie(session))
+        assert r.status_code == 200
+        assert (r.json()["org"], r.json()["role"]) == ("Gamma", "admin")
+
+
+async def test_suspended_active_org_without_other_membership_resolves_without_org(
+    api, db, settings
+):
+    users, orgs = UserService(db), OrgService(db)
+    owner = await users.create("owner@x.com")
+    alice = await users.create("alice@x.com")
+    bob = await users.create("bob@x.com")
+    acme = await orgs.create("Acme", owner)
+    beta = await orgs.create("Beta", owner)
+    await orgs.add_member(acme, alice, "member")
+    await orgs.add_member(beta, bob, "member")
+    sessions = [
+        await new_session(db, settings, alice, acme),
+        await new_session(db, settings, bob, beta),
+    ]
+    acme.status = "suspended"
+    await orgs.set_member_status(beta, bob, "suspended")
+    await db.commit()
+
+    for session in sessions:
+        r = await api.get("/t/whoami", headers=cookie(session))
+        assert r.status_code == 200
+        assert (r.json()["org"], r.json()["role"], r.json()["permissions"]) == (None, None, [])
+        r = await api.get("/t/manage-members", headers=cookie(session))
+        assert r.status_code == 403
+        assert r.json() == {"detail": "Missing permission: members.manage"}
 
 
 async def test_member_lacks_members_manage(api, db, settings):
@@ -355,6 +424,8 @@ async def test_csrf_json_blocks_cross_origin_cookie_write(api, db, settings):
         {**jar, "Origin": "http://testserver:8080", "X-Requested-With": "openhands-edition"},
         {**jar, "Origin": "https://testserver", "X-Requested-With": "openhands-edition"},
         {**jar, "X-Requested-With": "openhands-edition"},  # no Origin
+        # The Referer fallback is for HTML forms only.
+        {**jar, "Referer": f"{ALLOWED_ORIGIN}/", "X-Requested-With": "openhands-edition"},
         {**jar, "Origin": "null", "X-Requested-With": "openhands-edition"},
         {**jar, "Origin": ALLOWED_ORIGIN},  # no X-Requested-With / X-Session-API-Key
     ):
@@ -390,6 +461,7 @@ async def test_csrf_form_allows_same_origin_form_post(api, db):
     for headers in (
         {"Origin": EVIL_ORIGIN},
         {"Referer": f"{EVIL_ORIGIN}/login"},
+        {"Referer": "http://evil.example\\@testserver/login"},  # browsers read host evil.example
         {},
         {"Origin": "null", "Referer": f"{ALLOWED_ORIGIN}/login"},  # Origin wins when present
     ):
@@ -402,19 +474,28 @@ async def test_csrf_form_allows_same_origin_form_post(api, db):
 
 
 @pytest.mark.parametrize(
-    ("value", "origin"),
+    ("value", "from_url", "origin"),
     [
-        ("HTTPS://Example.COM:443/login?returnTo=/", "https://example.com"),
-        ("http://example.com:8080", "http://example.com:8080"),
-        ("http://[::1]:8080/", "http://[::1]:8080"),
-        ("http://example.com:99999", None),
-        ("ftp://example.com", None),
-        ("null", None),
-        ("", None),
+        # An Origin header value: exactly scheme://host[:port].
+        ("HTTP://TestServer:80", False, "http://testserver"),
+        ("https://example.com:8443", False, "https://example.com:8443"),
+        ("http://[::1]:8080", False, "http://[::1]:8080"),
+        ("http://testserver/", False, None),
+        ("http://evil.example\\@testserver", False, None),
+        ("http://testserver\\evil.example", False, None),  # browsers: host testserver
+        ("http://user:pw@testserver", False, None),
+        ("http://example.com:99999", False, None),
+        ("ftp://example.com", False, None),
+        ("null", False, None),
+        ("", False, None),
+        # The origin of a URL such as a Referer.
+        ("HTTPS://Example.COM:443/login?returnTo=/", True, "https://example.com"),
+        ("http://evil.example\\@testserver/login", True, None),
+        ("http://user@testserver/login", True, None),
     ],
 )
-def test_normalize_origin(value, origin):
-    assert normalize_origin(value) == origin
+def test_normalize_origin(value, from_url, origin):
+    assert normalize_origin(value, from_url=from_url) == origin
 
 
 async def test_ws_origin_required_for_cookie_auth(app, db, settings):
@@ -495,7 +576,7 @@ async def test_suspended_membership_and_user_403(api, db, settings):
     await orgs.set_member_status(acme, bob, "suspended")
     await db.commit()
 
-    r = await api.get("/t/whoami", headers=cookie(bob_session))
+    r = await api.get("/t/whoami", headers={**cookie(bob_session), "X-Org-Id": acme.id})
     assert r.status_code == 403
     assert r.json() == {"detail": "User membership is suspended"}
 
@@ -586,3 +667,108 @@ async def test_identity_resolved_once_per_request(api, db, settings):
 
     r = await api.get("/t/twice", headers=cookie(session))
     assert r.json() == {"same": True}
+
+
+async def test_optional_identity_suspended_user_returns_none(api, db, settings):
+    users, orgs = UserService(db), OrgService(db)
+    alice = await users.create("alice@x.com")
+    acme = await orgs.create("Acme", alice)
+    session = await new_session(db, settings, alice, acme)
+    await db.commit()
+    assert (await api.get("/t/maybe", headers=cookie(session))).json() == {"user": "alice@x.com"}
+
+    await users.set_status(alice, "suspended")
+    await db.commit()
+    # Pages that work signed out (sign-in, invitations) still render and can replace the cookie,
+    r = await api.get("/t/maybe", headers=cookie(session))
+    assert r.status_code == 200
+    assert r.json() == {"user": None}
+    # while routes that need the person still say why they refuse.
+    r = await api.get("/t/whoami", headers=cookie(session))
+    assert r.status_code == 403
+    assert r.json() == {"detail": "User is suspended"}
+
+
+async def test_duplicate_auth_cookies_are_not_a_session(api, db, settings):
+    users, orgs = UserService(db), OrgService(db)
+    alice = await users.create("alice@x.com")
+    mallory = await users.create("mallory@x.com")
+    mine = await new_session(db, settings, alice, await orgs.create("Acme", alice))
+    tossed = await new_session(db, settings, mallory, await orgs.create("Evil", mallory))
+    key = await new_key(db, alice)
+    await db.commit()
+    both = f"openhands_auth={tossed}; openhands_auth={mine}"
+
+    assert (await api.get("/t/whoami", headers=cookie(mine))).status_code == 200
+    # A sibling subdomain can plant a second cookie of the same name: never pick one of them.
+    for headers in (
+        {"Cookie": both},
+        [("Cookie", f"openhands_auth={mine}"), ("Cookie", f"openhands_auth={tossed}")],
+    ):
+        r = await api.get("/t/whoami", headers=headers)
+        assert r.status_code == 401
+        assert r.json() == {"detail": "Not authenticated"}
+    r = await api.get("/t/whoami", headers={"Cookie": both, **bearer(key)})
+    assert (r.json()["user"], r.json()["auth"]) == ("alice@x.com", "api_key")
+
+
+async def test_identity_cache_is_per_route_org(app, api, db, settings):
+    users, orgs = UserService(db), OrgService(db)
+    owner = await users.create("owner@x.com")
+    alice = await users.create("alice@x.com")
+    acme = await orgs.create("Acme", owner)
+    beta = await orgs.create("Beta", owner)
+    await orgs.add_member(acme, alice, "member")
+    await orgs.add_member(beta, alice, "admin")
+    session = await new_session(db, settings, alice, acme)
+    await db.commit()
+
+    @app.middleware("http")
+    async def resolve_before_routing(request, call_next):
+        # Before routing there is no {org_id}: this caches the identity in Acme.
+        async with session_scope(app.state.gateway.sessionmaker) as early_db:
+            assert (await optional_identity(request, early_db)).org.name == "Acme"
+        return await call_next(request)
+
+    r = await api.get(f"/t/orgs/{beta.id}/manage-members", headers=cookie(session))
+    assert r.status_code == 200
+    assert r.json() == {"org": "Beta"}
+
+
+async def test_revoke_session_cookie_without_identity(api, db, settings):
+    users, orgs = UserService(db), OrgService(db)
+    alice = await users.create("alice@x.com")
+    acme = await orgs.create("Acme", alice)
+    session = await new_session(db, settings, alice, acme)
+    other_device = await new_session(db, settings, alice, acme)
+    mallory = await users.create("mallory@x.com")
+    tossed = await new_session(db, settings, mallory)
+    await users.set_status(alice, "suspended")
+    await db.commit()
+
+    # The person cannot be resolved, yet signing out still revokes the session.
+    assert (await api.get("/t/whoami", headers=cookie(session))).status_code == 403
+    r = await api.post("/t/logout", headers=cookie(session))
+    assert r.json() == {"revoked": 1}
+    for headers in ({}, cookie("not-a-session")):
+        assert (await api.post("/t/logout", headers=headers)).json() == {"revoked": 0}
+
+    await users.set_status(alice, "active")
+    await db.commit()
+    assert (await api.get("/t/whoami", headers=cookie(session))).status_code == 401
+    assert (await api.get("/t/whoami", headers=cookie(other_device))).status_code == 200
+    # With a planted duplicate, every session the browser presents is revoked.
+    r = await api.post(
+        "/t/logout", headers={"Cookie": f"openhands_auth={other_device}; openhands_auth={tossed}"}
+    )
+    assert r.json() == {"revoked": 2}
+    for raw in (other_device, tossed):
+        assert (await api.get("/t/whoami", headers=cookie(raw))).status_code == 401
+
+
+async def test_allowed_origins_config_is_normalized(api, settings):
+    settings.allowed_origins = ["HTTPS://Canvas.Example.com:443/app/"]
+    r = await api.post("/t/form", data={}, headers={"Origin": "https://canvas.example.com"})
+    assert r.status_code == 200
+    r = await api.post("/t/form", data={}, headers={"Origin": ALLOWED_ORIGIN})
+    assert r.status_code == 403

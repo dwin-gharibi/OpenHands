@@ -2,7 +2,8 @@
 
 Credentials, in order: the ``openhands_auth`` session cookie, then ``Authorization: Bearer
 ohk_...`` (a personal API key). ``X-Session-API-Key`` is never a credential: Canvas always sends
-the placeholder ``edition-session`` there.
+the placeholder ``edition-session`` there. A request carrying two ``openhands_auth`` cookies has
+no session: one was planted (e.g. by a sibling subdomain), and neither is trusted.
 
 The org, first match wins:
 
@@ -10,11 +11,13 @@ The org, first match wins:
 2. ``org_id``, the org a route acts on (``optional_identity`` passes the ``{org_id}`` path
    parameter);
 3. the ``X-Org-Id`` header;
-4. the session's ``active_org_id``, unless the person has since left that org;
+4. the session's ``active_org_id``, while the person can still act there;
 5. the person's first active membership in an active org; else no org and no permissions.
 
-An org named by 1-4 must be one the person belongs to (instance admins: any org), and both the
-org and the membership must be active; otherwise the request gets 403.
+An org named explicitly (1-3) must be one the person belongs to (instance admins: any org), and
+both the org and the membership must be active; otherwise the request gets 403. The session's
+active org (4) is only a preference: when the person has left it, or it or their membership is
+suspended, the next rule applies, so a session never gets stuck in an org it cannot use.
 """
 
 from dataclasses import dataclass
@@ -24,6 +27,7 @@ from fastapi import HTTPException, status
 from fastapi.requests import HTTPConnection
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
+from starlette.requests import cookie_parser
 
 from ..db.models import ApiKey, Org, OrgMember, Session, User
 from ..identity.api_keys import ApiKeyService
@@ -41,6 +45,13 @@ ORG_SUSPENDED = "Organization is suspended"
 MEMBERSHIP_SUSPENDED = "User membership is suspended"
 NOT_A_MEMBER = "Not a member of this organization"
 KEY_BOUND_ELSEWHERE = "API key is bound to a different organization"
+
+
+class UserSuspendedError(HTTPException):
+    """403 ``User is suspended``: a valid credential whose owner is suspended."""
+
+    def __init__(self) -> None:
+        super().__init__(status.HTTP_403_FORBIDDEN, USER_SUSPENDED)
 
 
 @dataclass(frozen=True, slots=True)
@@ -64,9 +75,9 @@ async def resolve_identity(
 ) -> RequestIdentity | None:
     """The caller's identity, or None without a valid credential.
 
-    Raises 403 (HTTPException) for a suspended user, org or membership and for an org the
-    caller may not use. Accepts HTTP requests and WebSocket handshakes alike. Touches the
-    session's last-seen or the key's last-used time (flushed, not committed).
+    Raises 403 (HTTPException) for a suspended person (``UserSuspendedError``) and for an
+    explicitly named org they may not use. Accepts HTTP requests and WebSocket handshakes alike.
+    Touches the session's last-seen or the key's last-used time (flushed, not committed).
     """
     session, api_key = await _authenticate(request, db, settings)
     credential = session if session is not None else api_key
@@ -76,7 +87,7 @@ async def resolve_identity(
     if user is None:
         return None
     if user.status != "active":
-        raise _forbidden(USER_SUSPENDED)
+        raise UserSuspendedError()
     org, membership = await _resolve_org(request, db, user, session, api_key, org_id)
     if org is None:
         permissions = NO_PERMISSIONS
@@ -93,6 +104,25 @@ async def resolve_identity(
         permissions=permissions,
         ip=request.client.host if request.client else None,
     )
+
+
+async def revoke_session_cookie(
+    request: HTTPConnection, db: AsyncSession, settings: EditionSettings
+) -> list[Session]:
+    """Revoke every session the request's ``openhands_auth`` cookies name; return them.
+
+    For sign-out. It does not resolve the caller, so it works for a suspended person and when a
+    planted duplicate cookie leaves the request without a session. Unknown or expired tokens are
+    skipped.
+    """
+    sessions = SessionService(db, settings.session_ttl_s, settings.session_idle_s)
+    revoked = []
+    for raw in _auth_cookie_values(request):
+        session = await sessions.authenticate(raw, allow_suspended_user=True) if raw else None
+        if session is not None:
+            await sessions.revoke(session)
+            revoked.append(session)
+    return revoked
 
 
 async def first_active_membership(db: AsyncSession, user_id: str) -> tuple[Org, OrgMember] | None:
@@ -118,17 +148,32 @@ async def first_active_membership(db: AsyncSession, user_id: str) -> tuple[Org, 
 async def _authenticate(
     request: HTTPConnection, db: AsyncSession, settings: EditionSettings
 ) -> tuple[Session | None, ApiKey | None]:
-    # Suspended users' credentials come back so resolve_identity can answer 403, not 401.
-    raw_session = request.cookies.get(AUTH_COOKIE)
-    if raw_session:
+    # Suspended people's credentials come back so resolve_identity can answer 403, not 401.
+    raw_sessions = _auth_cookie_values(request)
+    if len(raw_sessions) == 1 and raw_sessions[0]:
         sessions = SessionService(db, settings.session_ttl_s, settings.session_idle_s)
-        session = await sessions.authenticate(raw_session, allow_suspended_user=True)
+        session = await sessions.authenticate(raw_sessions[0], allow_suspended_user=True)
         if session is not None:
             return session, None
     raw_key = _bearer_token(request)
     if raw_key:
         return None, await ApiKeyService(db).authenticate(raw_key, allow_suspended_user=True)
     return None, None
+
+
+def _auth_cookie_values(request: HTTPConnection) -> list[str]:
+    """Every ``openhands_auth`` value the request carries, across all Cookie headers.
+
+    ``request.cookies`` keeps only the last of several same-named cookies, so the headers are
+    read pair by pair.
+    """
+    values = []
+    for header in request.headers.getlist("cookie"):
+        for pair in header.split(";"):
+            parsed = cookie_parser(pair)
+            if AUTH_COOKIE in parsed:
+                values.append(parsed[AUTH_COOKIE])
+    return values
 
 
 def _bearer_token(request: HTTPConnection) -> str | None:
@@ -156,8 +201,9 @@ async def _resolve_org(
         return await _named_org(db, user, named)
     if session is not None and session.active_org_id is not None:
         found = await _org_and_membership(db, user, session.active_org_id)
-        if found is not None:  # else the person has left that org: fall back
-            return _check_active(*found)
+        if found is not None and _suspension(*found) is None:
+            return found
+        # The person left that org, or it or their membership is suspended: fall back.
     return await first_active_membership(db, user.id) or (None, None)
 
 
@@ -165,7 +211,10 @@ async def _named_org(db: AsyncSession, user: User, org_id: str) -> tuple[Org, Or
     found = await _org_and_membership(db, user, org_id)
     if found is None:
         raise _forbidden(NOT_A_MEMBER)
-    return _check_active(*found)
+    reason = _suspension(*found)
+    if reason is not None:
+        raise _forbidden(reason)
+    return found
 
 
 async def _org_and_membership(
@@ -181,12 +230,13 @@ async def _org_and_membership(
     return org, membership
 
 
-def _check_active(org: Org, membership: OrgMember | None) -> tuple[Org, OrgMember | None]:
+def _suspension(org: Org, membership: OrgMember | None) -> str | None:
+    """Why the person cannot act in ``org`` right now, or None if they can."""
     if org.status != "active":
-        raise _forbidden(ORG_SUSPENDED)
+        return ORG_SUSPENDED
     if membership is not None and membership.status != "active":
-        raise _forbidden(MEMBERSHIP_SUSPENDED)
-    return org, membership
+        return MEMBERSHIP_SUSPENDED
+    return None
 
 
 def _forbidden(detail: str) -> HTTPException:

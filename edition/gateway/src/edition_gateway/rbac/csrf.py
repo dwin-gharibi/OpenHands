@@ -18,12 +18,15 @@ SAFE_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
 _DEFAULT_PORTS = {"http": 80, "https": 443}
 
 
-def normalize_origin(value: str | None) -> str | None:
-    """``scheme://host[:port]`` of an http(s) origin or URL, lowercased, default port dropped.
+def normalize_origin(value: str | None, *, from_url: bool = False) -> str | None:
+    """``scheme://host[:port]`` for http(s): lowercased, default port dropped.
 
-    None for anything else, including the opaque origin ``null``.
+    By default ``value`` is an ``Origin`` header, which has no path, query or fragment;
+    ``from_url=True`` takes the origin of a whole URL, such as a ``Referer``. None for anything
+    else: ``null``, other schemes, a bad port, user info, or a backslash (browsers read it as
+    ``/``, ``urlsplit`` does not, so the two would disagree on the host).
     """
-    if not value:
+    if not value or "\\" in value:
         return None
     try:
         parts = urlsplit(value.strip())
@@ -31,7 +34,9 @@ def normalize_origin(value: str | None) -> str | None:
     except ValueError:
         return None
     scheme, host = parts.scheme.lower(), parts.hostname
-    if scheme not in _DEFAULT_PORTS or not host:
+    if scheme not in _DEFAULT_PORTS or not host or "@" in parts.netloc:
+        return None
+    if not from_url and (parts.path or parts.query or parts.fragment):
         return None
     if ":" in host:  # IPv6 literal
         host = f"[{host}]"
@@ -45,13 +50,14 @@ def enforce_csrf_json(request: Request, identity: RequestIdentity) -> None:
     ``X-Requested-With`` or ``X-Session-API-Key`` header.
 
     A custom header forces a CORS preflight, which the gateway never grants to other origins.
-    ``X-Session-API-Key`` only serves as that signal here; it is never a credential.
+    ``X-Session-API-Key`` only serves as that signal here; it is never a credential. There is
+    no ``Referer`` fallback: browsers always send ``Origin`` on these requests.
     """
     if request.method in SAFE_METHODS or identity.auth != "session":
         return
     headers = request.headers
     marked = bool(headers.get("x-requested-with") or headers.get("x-session-api-key"))
-    if not (marked and _is_allowed(request, headers.get("origin"))):
+    if not (marked and _is_allowed(request, normalize_origin(headers.get("origin")))):
         raise HTTPException(status.HTTP_403_FORBIDDEN, CSRF_BLOCKED)
 
 
@@ -61,9 +67,11 @@ def enforce_csrf_form(request: Request, identity: RequestIdentity | None = None)
     if request.method in SAFE_METHODS or (identity is not None and identity.auth == "api_key"):
         return
     origin = request.headers.get("origin")
-    if origin is None:
-        origin = request.headers.get("referer")
-    if not _is_allowed(request, origin):
+    if origin is not None:
+        candidate = normalize_origin(origin)
+    else:
+        candidate = normalize_origin(request.headers.get("referer"), from_url=True)
+    if not _is_allowed(request, candidate):
         raise HTTPException(status.HTTP_403_FORBIDDEN, CSRF_BLOCKED)
 
 
@@ -73,7 +81,7 @@ def check_ws_origin(websocket: WebSocket) -> bool:
     Required for cookie-authenticated upgrades; on False the caller closes the handshake with
     1008 (policy violation), which is what ``enforce_ws_origin`` does.
     """
-    return _is_allowed(websocket, websocket.headers.get("origin"))
+    return _is_allowed(websocket, normalize_origin(websocket.headers.get("origin")))
 
 
 def enforce_ws_origin(websocket: WebSocket, identity: RequestIdentity) -> None:
@@ -85,6 +93,9 @@ def enforce_ws_origin(websocket: WebSocket, identity: RequestIdentity) -> None:
 
 
 def _is_allowed(conn: HTTPConnection, origin: str | None) -> bool:
-    candidate = normalize_origin(origin)
+    """``origin`` (normalized, or None) is one of ``settings.allowed_origins``.
+
+    Configured entries are read as URLs, so ``https://host/`` there means ``https://host``.
+    """
     allowed = conn.app.state.gateway.settings.allowed_origins
-    return candidate is not None and candidate in {normalize_origin(o) for o in allowed}
+    return origin is not None and origin in {normalize_origin(o, from_url=True) for o in allowed}
