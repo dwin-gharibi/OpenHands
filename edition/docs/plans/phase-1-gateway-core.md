@@ -350,18 +350,23 @@ tests/e2e/mock-llm/scripts/mock-llm-server.py (adds --host)
 | `GET /me` | identity | `{user:{id,email,display_name,is_instance_admin}, active_org:{id,name,role,permissions:[...]}, orgs:[{id,name,role}]}` |
 | `POST /session/active-org` `{org_id}` | session, and a member of that org | 204 |
 | `GET/POST /orgs` | identity / instance admin | |
-| `GET/PATCH/DELETE /orgs/{id}` | `org.view` / `org.edit` / `org.delete` | |
-| `GET /orgs/{id}/members?query&limit&cursor` | `members.view` | `{items:[{user_id,email,display_name,role,status,managed_by_sso}], next_cursor}` |
-| `PATCH /orgs/{id}/members/{uid}` `{role?,status?}` | `members.manage` | Touching an owner (role to or from owner, or suspending an owner) also needs `members.manage_owners`. 409 if it would leave no active owner. |
-| `DELETE /orgs/{id}/members/{uid}` | `members.manage`, or self | Removing an owner needs `members.manage_owners`. 409 for the last owner. |
-| `GET/POST /orgs/{id}/invitations`, `DELETE …/{inv}` | `members.manage` | Inviting as owner needs `members.manage_owners`. POST returns `invite_url` once. |
+| `GET/PATCH/DELETE /orgs/{org_id}` | `org.view` / `org.edit` / `org.delete` | |
+| `GET /orgs/{org_id}/members?query&limit&cursor` | `members.view` | `{items:[{user_id,email,display_name,role,status,managed_by_sso}], next_cursor}` |
+| `PATCH /orgs/{org_id}/members/{uid}` `{role?,status?}` | `members.manage` | Touching an owner (role to or from owner, or suspending an owner) also needs `members.manage_owners`. 409 if it would leave no active owner. |
+| `DELETE /orgs/{org_id}/members/{uid}` | `members.manage`, or self | Removing an owner needs `members.manage_owners`. 409 for the last owner. |
+| `GET/POST /orgs/{org_id}/invitations`, `DELETE …/{inv}` | `members.manage` | Inviting as owner needs `members.manage_owners`. POST returns `invite_url` once. |
 | `GET/POST /api-keys`, `DELETE /api-keys/{id}` | identity | POST returns `key` once. |
-| `GET /orgs/{id}/audit?cursor&limit&action` | `audit.view` | |
-| `GET/PUT /orgs/{id}/llm-default` | `llm.manage` | `{provider, model, base_url, api_key_set}`; the key is write-only. PUT calls `on_llm_default_changed(org_id)`. Task 1 defines this as a no-op hook on `GatewayState`; Task 7 makes it re-apply LLM setup to the org's running workspaces. |
+| `GET /orgs/{org_id}/audit?cursor&limit&action` | `audit.view` | |
+| `GET/PUT /orgs/{org_id}/llm-default` | `llm.manage` | `{provider, model, base_url, api_key_set}`; the key is write-only. PUT calls `on_llm_default_changed(org_id)`. Task 1 defines this as a no-op hook on `GatewayState`; Task 7 makes it re-apply LLM setup to the org's running workspaces. |
 
 Every state change writes an audit event.
 
+- Org-scoped routes must use the path parameter name `{org_id}`, exactly. The Task 4 dependencies (`current_identity`, `require`) bind permission checks to the org named by that parameter. Any other name would check the session's org instead, which is a cross-org escalation.
+- `POST /session/active-org` resolves identity with `org_id=<target>`, so a person can switch away from a suspended org.
+- Cookie-authenticated test writes send `Origin` plus `X-Requested-With`.
+
 - [ ] **Step 1: Write failing tests.** One per row, plus:
+  - `test_cross_org_permission_is_scoped_to_route_org`: Alice is an admin in org A and a plain member in org B. Every org-scoped write route on B returns 403 for her, even when her session's active org is A and she sends `X-Org-Id: A`. Parametrize over all org-scoped write routes.
   - `test_member_cannot_invite_403`
   - `test_admin_cannot_grant_or_remove_or_suspend_owner_403`
   - `test_cannot_remove_last_owner_409`
