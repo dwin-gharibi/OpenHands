@@ -2,12 +2,14 @@
 or remove workspaces. Nothing here needs Docker; tests/integration runs the real image."""
 
 import asyncio
+import base64
 import json
+import re
 from datetime import timedelta
 from types import SimpleNamespace
 
 import pytest
-from sqlalchemy import select, update
+from sqlalchemy import delete, select, update
 
 from edition_gateway.app import GatewayState, create_internal_app, create_public_app
 from edition_gateway.db.models import Org, OrgMember, User, Workspace
@@ -16,6 +18,7 @@ from edition_gateway.identity.orgs import OrgService
 from edition_gateway.identity.sessions import SessionService
 from edition_gateway.identity.users import UserService
 from edition_gateway.security.tokens import hash_token
+from edition_gateway.settings import EditionSettings
 from edition_gateway.workspaces import idle, keys
 from edition_gateway.workspaces import manager as manager_module
 from edition_gateway.workspaces.docker_driver import (
@@ -85,6 +88,36 @@ def docker_driver(settings, daemon: FakeDockerClient, **overrides) -> DockerWork
     if overrides:
         settings = settings.model_copy(update=overrides)
     return DockerWorkspaceDriver(settings, client_factory=lambda: daemon)
+
+
+def make_manager(gateway, settings, driver, ingress, **overrides) -> WorkspaceManager:
+    """A second manager on the gateway's database, e.g. with other settings or a real driver."""
+    if overrides:
+        settings = settings.model_copy(update=overrides)
+    m = WorkspaceManager(gateway.db, driver, settings, gateway.crypto, transport=ingress.transport)
+    m.poll_interval_s = 0.01
+    return m
+
+
+async def until(predicate, timeout_s: float = 5.0) -> None:
+    for _ in range(int(timeout_s / 0.01)):
+        if predicate():
+            return
+        await asyncio.sleep(0.01)
+    raise AssertionError("condition not met in time")
+
+
+def requested(ingress, host, path) -> bool:
+    return any(r.path == path for r in ingress.for_host(host))
+
+
+async def suspend(db, org_id, user_id) -> None:
+    await db.execute(
+        update(OrgMember)
+        .where(OrgMember.org_id == org_id, OrgMember.user_id == user_id)
+        .values(status="suspended")
+    )
+    await db.commit()
 
 
 # --- keys and records -----------------------------------------------------------------------
@@ -197,7 +230,8 @@ async def test_concurrent_ensure_running_single_container(
 
 async def test_stuck_starting_recovered(manager, db, people, driver, settings):
     ws = await manager.get_or_create(people.bob, people.org)
-    stale = clock.utcnow() - timedelta(seconds=settings.workspace_start_timeout_s + 1)
+    # Well past the start budget and any grace after it.
+    stale = clock.utcnow() - timedelta(seconds=settings.workspace_start_timeout_s + 600)
     await db.execute(
         update(Workspace)
         .where(Workspace.id == ws.id)
@@ -211,6 +245,35 @@ async def test_stuck_starting_recovered(manager, db, people, driver, settings):
     assert reported.status == "error"
     assert await manager.status(ws.id) == WorkspaceState("running", None)
     assert driver.start_calls == [ws.id]
+
+
+async def test_start_just_past_its_budget_is_not_reclaimed(
+    public_app, db, settings, people, driver, ingress
+):
+    """The winner's own timeout fires at the budget; losers wait a grace beyond it."""
+    manager = make_manager(
+        public_app.state.gateway, settings, driver, ingress, workspace_start_timeout_s=1
+    )
+    ws = await manager.get_or_create(people.bob, people.org)
+    just_past = clock.utcnow() - timedelta(seconds=1.5)
+    await db.execute(
+        update(Workspace)
+        .where(Workspace.id == ws.id)
+        .values(status="starting", status_changed_at=just_past)
+    )
+    await db.commit()
+
+    try:
+        waiting = asyncio.create_task(manager.ensure_running(ws.id))
+        await asyncio.sleep(0.2)
+        driver.seed(ws.id)  # the winner finishes
+        await db.execute(update(Workspace).where(Workspace.id == ws.id).values(status="running"))
+        await db.commit()
+        await waiting
+    finally:
+        await manager.aclose()
+
+    assert driver.start_calls == []
 
 
 async def test_running_row_without_container_is_stopped_then_restarted(manager, db, people, driver):
@@ -229,10 +292,16 @@ async def test_running_row_without_container_is_stopped_then_restarted(manager, 
     assert (await row(db, ws.id)).status == "running"
 
 
-async def test_start_failure_sets_safe_error_and_retry_recovers(manager, gateway, people, driver):
+async def test_start_failure_sets_safe_error_and_retry_recovers(
+    manager, gateway, people, driver, caplog
+):
     ws = await manager.get_or_create(people.bob, people.org)
-    secret = keys.session_key(gateway.crypto, ws)
-    driver.fail_start = RuntimeError(f"daemon echoed {secret}")
+    secrets = [
+        keys.session_key(gateway.crypto, ws),
+        keys.llm_key(gateway.crypto, ws),
+        keys.webhook_token(gateway.crypto, ws),
+    ]
+    driver.fail_start = RuntimeError("daemon echoed " + " ".join(secrets))
 
     with pytest.raises(WorkspaceStartError) as failed:
         await manager.ensure_running(ws.id)
@@ -241,8 +310,23 @@ async def test_start_failure_sets_safe_error_and_retry_recovers(manager, gateway
     await manager.ensure_running(ws.id)
 
     assert state.status == "error" and state.error
-    assert secret not in state.error and secret not in str(failed.value)
+    for secret in secrets:
+        assert secret not in state.error and secret not in str(failed.value)
+        assert secret not in caplog.text  # messages and any tracebacks
+    logged = [rec.getMessage() for rec in caplog.records if ws.id in rec.getMessage()]
+    assert any("RuntimeError" in message and "[redacted]" in message for message in logged)
     assert (await manager.status(ws.id)).status == "running"
+
+
+async def test_driver_errors_in_ensure_running_are_wrapped(manager, gateway, people, driver):
+    ws = await started(manager, people.bob, people.org)
+    secret = keys.session_key(gateway.crypto, ws)
+    driver.fail_status = RuntimeError(f"docker said {secret}")
+
+    with pytest.raises(WorkspaceStartError) as failed:
+        await manager.ensure_running(ws.id)
+
+    assert secret not in str(failed.value)
 
 
 async def test_start_waits_for_health_then_times_out(public_app, settings, people, driver, ingress):
@@ -271,6 +355,118 @@ async def test_start_waits_for_health_then_times_out(public_app, settings, peopl
     assert (await manager.status(ws.id)).status == "running"
 
 
+# --- supersession: someone else acts on the workspace while it starts ----------------------
+
+
+@pytest.mark.parametrize("moment", ["during_start", "health_wait"])
+async def test_stop_revoked_during_a_start_supersedes_it(
+    moment, manager, db, people, driver, ingress
+):
+    """Revoked while Docker is still starting the container (so only the superseded start can
+    stop it) or while the start waits for health."""
+    ws = await manager.get_or_create(people.bob, people.org)
+    host = driver.host(ws.id)
+    revoked: list[str] = []
+
+    async def revoke() -> None:
+        await suspend(db, people.org.id, people.bob.id)
+        revoked.extend(await manager.stop_revoked())
+
+    if moment == "during_start":
+        driver.start_hook = revoke
+        await_revocation = None
+    else:
+        ingress.server(host).automation_ok = False
+        await_revocation = revoke
+    start = asyncio.create_task(manager.ensure_running(ws.id))
+    if await_revocation is not None:
+        await until(lambda: requested(ingress, host, READY_PATHS[1]))
+        await await_revocation()
+
+    with pytest.raises(WorkspaceStartError) as failed:
+        await start
+    assert revoked == [ws.id]
+    assert str(failed.value) == manager_module.STOPPED_WHILE_STARTING
+    assert (await row(db, ws.id)).status == "stopped"
+    assert driver.containers[ws.id].status == "stopped"
+
+
+@pytest.mark.parametrize("moment", ["health_wait", "llm_setup"])
+async def test_org_deletion_during_a_start_supersedes_it(
+    moment, client, manager, db, settings, people, driver, ingress
+):
+    ws = await manager.get_or_create(people.bob, people.org)
+    host, org_id = driver.host(ws.id), people.org.id
+    headers = await login(db, settings, people.owner, people.org)
+    if moment == "health_wait":
+        ingress.server(host).automation_ok = False
+    else:
+
+        async def delete_row(request):  # the DELETE route's commit, landing mid LLM setup
+            if (request.method, request.path) == ORG_DEFAULT_WRITE:
+                await db.execute(delete(Workspace).where(Workspace.id == ws.id))
+                await db.commit()
+
+        ingress.hook = delete_row
+    start = asyncio.create_task(manager.ensure_running(ws.id))
+    if moment == "health_wait":
+        await until(lambda: requested(ingress, host, READY_PATHS[1]))
+        assert (await client.delete(f"{V1}/orgs/{org_id}", headers=headers)).status_code == 204
+
+    with pytest.raises(WorkspaceStartError) as failed:
+        await start
+
+    assert str(failed.value) == manager_module.STOPPED_WHILE_STARTING
+    assert ws.id not in driver.containers and ws.id not in driver.networks
+
+
+async def test_access_lost_during_llm_setup_stops_the_start(manager, db, people, driver, ingress):
+    ws = await manager.get_or_create(people.bob, people.org)
+
+    async def suspend_mid_setup(request):
+        if (request.method, request.path) == ORG_DEFAULT_WRITE:
+            await suspend(db, people.org.id, people.bob.id)
+
+    ingress.hook = suspend_mid_setup
+
+    with pytest.raises(WorkspaceAccessError):
+        await manager.ensure_running(ws.id)
+
+    assert (await row(db, ws.id)).status == "stopped"
+    assert driver.containers[ws.id].status == "stopped"
+
+
+async def test_reset_during_a_start_keeps_the_new_container_and_key(
+    manager, gateway, db, people, driver, ingress
+):
+    ws = await manager.get_or_create(people.bob, people.org)
+    host = driver.host(ws.id)
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def hold_first_health_check(request):
+        if request.path == READY_PATHS[1] and not entered.is_set():
+            entered.set()
+            await release.wait()
+
+    ingress.hook = hold_first_health_check
+    start = asyncio.create_task(manager.ensure_running(ws.id))
+    await asyncio.wait_for(entered.wait(), 5)
+
+    await manager.reset(ws.id)
+    release.set()
+
+    with pytest.raises(WorkspaceStartError):
+        await start  # the superseded start gives up
+    fresh = await row(db, ws.id)
+    assert fresh.status == "running"
+    assert driver.containers[ws.id].status == "running"
+    assert driver.containers[ws.id].env["OH_SESSION_API_KEYS_0"] == keys.session_key(
+        gateway.crypto, fresh
+    )
+    stored = ingress.server(host).llm_profiles["org-default"]["api_key"]
+    assert stored == keys.llm_key(gateway.crypto, fresh)
+
+
 async def test_touch_writes_at_most_once_per_minute(manager, db, people, monkeypatch):
     ws = await manager.get_or_create(people.bob, people.org)
     now = [1000.0]
@@ -295,7 +491,8 @@ async def test_touch_writes_at_most_once_per_minute(manager, db, people, monkeyp
 async def test_llm_setup_profile_body_shape_and_agent_profile_ref(
     manager, gateway, people, driver, ingress, settings
 ):
-    """A fresh workspace: the seeded ``default`` agent profile is active with a dangling ref."""
+    """A fresh workspace: the seeded ``default`` agent profile is active with a dangling ref; the
+    repair changes only its ``llm_profile_ref`` (the seed carries no other fields here)."""
     ws = await manager.get_or_create(people.bob, people.org)
     host = driver.host(ws.id)
     server = ingress.server(host)
@@ -397,6 +594,64 @@ async def test_llm_setup_activation_rules(case, expected, manager, people, drive
         assert server.agent_profiles["default"]["agent_kind"] == "acp"
 
 
+async def test_llm_setup_repairs_dangling_default_keeping_its_fields(
+    manager, people, driver, ingress
+):
+    ws = await manager.get_or_create(people.bob, people.org)
+    server = ingress.server(driver.host(ws.id))
+    own = {
+        "persona": "A careful reviewer.",
+        "tools": [{"name": "terminal", "params": {}}],
+        "disabled_skills": ["noisy-skill"],
+        "condenser": {"condenser_kind": "llm_summarizing", "enabled": False},
+        "secret_refs": ["GITHUB_TOKEN"],
+        "mcp_server_refs": [],
+        "revision": 3,
+        "schema_version": 4,
+    }
+    seeded = server.add_agent_profile("default", llm_profile_ref="deleted-profile", **own)
+    server.active_agent_profile_id = seeded["id"]
+
+    await manager.ensure_running(ws.id)
+
+    posted = next(
+        r.body
+        for r in ingress.for_host(driver.host(ws.id))
+        if (r.method, r.path) == ("POST", "/api/agent-profiles/default")
+    )
+    repaired = server.agent_profiles["default"]
+    assert repaired["llm_profile_ref"] == "org-default"
+    for field, value in own.items():
+        if field != "revision":  # server-managed, never sent
+            assert repaired[field] == value, field
+    assert "id" not in posted and "revision" not in posted
+
+
+async def test_llm_setup_tolerates_the_agent_profile_limit(
+    manager, people, driver, ingress, caplog
+):
+    ws = await manager.get_or_create(people.bob, people.org)
+    server = ingress.server(driver.host(ws.id))
+    # Another profile is active, so listing seeds nothing; recreating default hits the limit.
+    server.active_agent_profile_id = server.add_agent_profile("research", llm_profile_ref="x")["id"]
+    server.fail[("POST", "/api/agent-profiles/default")] = 409
+
+    await manager.ensure_running(ws.id)
+
+    posted = [
+        r.body
+        for r in ingress.for_host(driver.host(ws.id))
+        if (r.method, r.path) == ("POST", "/api/agent-profiles/default")
+    ]
+    assert (await manager.status(ws.id)).status == "running"
+    assert any(
+        "default" in rec.getMessage() for rec in caplog.records if rec.levelname == "WARNING"
+    )
+    # Creating ``default``: the ensureMockLLMAgentProfile field layout, refs never [].
+    create = {"agent_kind": "openhands", "llm_profile_ref": "org-default", "secret_refs": None}
+    assert posted == [create]
+
+
 async def test_reapply_on_llm_default_change(
     client, manager, db, settings, people, driver, ingress, caplog
 ):
@@ -420,7 +675,9 @@ async def test_reapply_on_llm_default_change(
     assert ingress.writes(driver.host(applied.id))[before[applied.id]] == ORG_DEFAULT_WRITE
     assert len(ingress.writes(driver.host(elsewhere.id))) == before[elsewhere.id]
     assert ingress.for_host(driver.host(stopped.id)) == []
-    assert any(failing.id in rec.getMessage() and rec.exc_info for rec in caplog.records)
+    assert any(
+        failing.id in rec.getMessage() and rec.levelname == "ERROR" for rec in caplog.records
+    )
 
 
 async def test_reapply_concurrency_is_bounded(manager, db, people, ingress):
@@ -485,6 +742,78 @@ async def test_orphan_sweep_removes_unknown_containers_keeps_volumes(
     assert any("oh-ws-stray-home" in rec.getMessage() for rec in caplog.records)
 
 
+async def test_failed_start_container_is_stopped_by_a_tick_after_a_grace(
+    manager, db, people, driver, ingress
+):
+    ws = await manager.get_or_create(people.bob, people.org)
+    ingress.server(driver.host(ws.id)).fail[ORG_DEFAULT_WRITE] = 500  # LLM setup fails
+    with pytest.raises(WorkspaceStartError):
+        await manager.ensure_running(ws.id)
+    await idle.tick(manager)
+    within_grace = driver.containers[ws.id].status  # an immediate retry may still reuse it
+    long_ago = clock.utcnow() - timedelta(minutes=10)
+    await db.execute(
+        update(Workspace).where(Workspace.id == ws.id).values(status_changed_at=long_ago)
+    )
+    await db.commit()
+
+    await idle.tick(manager)
+
+    assert within_grace == "running"
+    assert driver.containers[ws.id].status == "stopped"
+    assert (await row(db, ws.id)).status == "error"
+
+
+async def test_stop_revoked_stops_a_container_running_under_an_error_row(
+    manager, db, people, driver, ingress
+):
+    ws = await manager.get_or_create(people.bob, people.org)
+    ingress.server(driver.host(ws.id)).fail[ORG_DEFAULT_WRITE] = 500
+    with pytest.raises(WorkspaceStartError):
+        await manager.ensure_running(ws.id)
+    await suspend(db, people.org.id, people.bob.id)
+
+    stopped = await manager.stop_revoked()
+
+    assert stopped == [ws.id]
+    assert driver.containers[ws.id].status == "stopped"
+
+
+async def test_idle_stop_spares_a_workspace_touched_during_its_checks(
+    manager, db, settings, people, driver, ingress
+):
+    ws = await started(manager, people.bob, people.org)
+    old = clock.utcnow() - timedelta(minutes=settings.workspace_idle_minutes + 1)
+    await db.execute(update(Workspace).where(Workspace.id == ws.id).values(last_active_at=old))
+    await db.commit()
+
+    async def activity_meanwhile(request):
+        if request.path == "/api/automation/v1":
+            await manager.touch(ws.id)
+
+    ingress.hook = activity_meanwhile
+
+    stopped = await idle.stop_idle(manager)
+
+    assert stopped == []
+    assert (await row(db, ws.id)).status == "running"
+    assert driver.containers[ws.id].status == "running"
+
+
+async def test_stop_revoked_runs_with_bounded_concurrency(manager, db, people, driver):
+    users = [await add_member(db, people.org, f"r{i}@x.com") for i in range(4)]
+    workspaces = [await started(manager, user, people.org) for user in users]
+    await db.execute(update(Org).where(Org.id == people.org.id).values(status="suspended"))
+    await db.commit()
+    manager.stop_concurrency = 2
+    driver.stop_delay = 0.02
+
+    stopped = await manager.stop_revoked()
+
+    assert sorted(stopped) == sorted(ws.id for ws in workspaces)
+    assert driver.max_stops_in_flight == 2
+
+
 async def test_revoked_access_stops_workspaces_keeps_rows_and_volumes(manager, db, people, driver):
     keep = await add_member(db, people.org, "keep@x.com")
     suspended_member = await add_member(db, people.org, "susp@x.com")
@@ -519,9 +848,12 @@ async def test_revoked_access_stops_workspaces_keeps_rows_and_volumes(manager, d
         await manager.ensure_running(revoked[0].id)
 
 
-@pytest.mark.parametrize("action", ["remove_member", "suspend_member", "suspend_org"])
+@pytest.mark.parametrize(
+    ("action", "expected_status"),
+    [("remove_member", 204), ("suspend_member", 200), ("suspend_org", 200)],
+)
 async def test_access_change_routes_stop_workspaces(
-    action, client, manager, db, settings, people, driver
+    action, expected_status, client, manager, db, settings, people, driver
 ):
     ws = await started(manager, people.bob, people.org)
     owner = await login(db, settings, people.owner, people.org)
@@ -540,7 +872,7 @@ async def test_access_change_routes_stop_workspaces(
             headers=await login(db, settings, root),
         )
 
-    assert r.status_code in (200, 204)
+    assert r.status_code == expected_status
     assert driver.containers[ws.id].status == "stopped"
     assert (await row(db, ws.id)).status == "stopped"
 
@@ -672,6 +1004,7 @@ async def test_host_mode_publishes_ephemeral_loopback_ports(settings):
     }
     assert {k: v for k, v in created.labels.items() if k != "edition.spec"} == {
         "edition.managed": "true",
+        "edition.instance": settings.instance_id,
         "edition.workspace_id": "a1",
         "edition.user_id": "u1",
         "edition.org_id": "o1",
@@ -748,3 +1081,115 @@ async def test_cleanup_all_and_orphan_listing_use_the_managed_label(settings):
     assert daemon.container_map == {}
     assert set(daemon.network_map) == {"bridge"}
     assert set(daemon.volume_map) == {"unrelated"}
+
+
+async def test_conflicting_container_with_another_configuration_is_replaced(settings):
+    daemon = FakeDockerClient()
+    driver = docker_driver(settings, daemon)
+    ws = Workspace(id="w1", user_id="u1", org_id="o1")
+
+    def leftover(name, kwargs):  # appears between the lookup and the create, with old settings
+        labels = {**kwargs["labels"], "edition.spec": "stale"}
+        daemon.create_container_now(name, {**kwargs, "labels": labels, "environment": {"K": "old"}})
+
+    daemon.before_create = leftover
+
+    await driver.start(ws, {"K": "new"})
+
+    container = daemon.container_map["oh-ws-w1"]
+    assert container.kwargs["environment"] == {"K": "new"}
+    assert container.labels["edition.spec"] != "stale" and container.status == "running"
+
+
+async def test_gateway_reattached_after_its_container_is_recreated(
+    public_app, settings, people, ingress
+):
+    """A new gateway container is on no workspace network: the next tick, ``ensure_running``
+    and a gateway start each put it back."""
+    daemon = FakeDockerClient()
+    docker_mode = docker_driver(settings, daemon, gateway_container="edition-gw")
+    manager = make_manager(public_app.state.gateway, settings, docker_mode, ingress)
+    ws = await manager.get_or_create(people.bob, people.org)
+    try:
+        await manager.ensure_running(ws.id)
+        network = daemon.network_map[f"oh-ws-{ws.id}"]
+        network.endpoints.clear()
+        await idle.tick(manager)
+        after_tick = dict(network.endpoints)
+        network.endpoints.clear()
+        await manager.ensure_running(ws.id)
+        after_ensure = dict(network.endpoints)
+    finally:
+        await manager.aclose()
+    network.endpoints.clear()
+    state = GatewayState(
+        settings,
+        migrated=True,
+        driver=docker_mode,
+        ingress_transport=ingress.transport,
+        idle_interval_s=3600,
+    )
+    await state.start()
+    try:
+        await until(lambda: bool(network.endpoints))
+    finally:
+        await state.stop()
+
+    expected = {"edition-gw": [settings.internal_hostname]}
+    assert after_tick == after_ensure == dict(network.endpoints) == expected
+
+
+async def test_container_configuration_ignores_the_gateway_container_name(settings):
+    daemon = FakeDockerClient()
+    ws = Workspace(id="w1", user_id="u1", org_id="o1")
+
+    first = await docker_driver(settings, daemon, gateway_container="gw-a").start(ws, {"K": "1"})
+    second = await docker_driver(settings, daemon, gateway_container="gw-b").start(ws, {"K": "1"})
+
+    assert first == second  # a recreated gateway container does not recreate every workspace
+
+
+async def test_other_installations_survive_cleanup_and_orphan_sweep(
+    public_app, settings, people, ingress
+):
+    daemon = FakeDockerClient()
+    ours = docker_driver(settings, daemon)
+    theirs = docker_driver(settings, daemon, instance_id="another-install")
+    manager = make_manager(public_app.state.gateway, settings, ours, ingress)
+    ws = await manager.get_or_create(people.bob, people.org)
+    try:
+        await manager.ensure_running(ws.id)
+        await theirs.start(Workspace(id="theirs", user_id="u9", org_id="o9"), {})  # no row here
+        labelled = {
+            daemon.container_map[f"oh-ws-{ws.id}"].labels["edition.instance"],
+            daemon.network_map[f"oh-ws-{ws.id}"].labels["edition.instance"],
+            daemon.volume_map[f"oh-ws-{ws.id}-home"].attrs["Labels"]["edition.instance"],
+        }
+        listed = await ours.managed_workspace_ids()
+        swept = await manager.sweep_orphans()
+        await ours.cleanup_all()
+    finally:
+        await manager.aclose()
+
+    assert labelled == {settings.instance_id}
+    assert listed == {ws.id} and swept == []
+    assert set(daemon.container_map) == {"oh-ws-theirs"}
+    assert set(daemon.network_map) == {"bridge", "oh-ws-theirs"}
+    assert set(daemon.volume_map) == {"oh-ws-theirs-home", "oh-ws-theirs-projects"}
+
+
+def test_instance_id_is_a_stable_digest_of_the_secret_unless_set(monkeypatch):
+    monkeypatch.delenv("EDITION_INSTANCE_ID", raising=False)
+    common = {"public_url": "http://testserver", "database_url": "sqlite+aiosqlite:///unused.db"}
+    key_a = "BwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyAhIiMkJSY="
+    key_b = base64.b64encode(bytes(range(100, 132))).decode()
+
+    a = EditionSettings(secret_key=key_a, **common)
+    again = EditionSettings(secret_key=key_a, **common)
+    other = EditionSettings(secret_key=key_b, **common)
+    monkeypatch.setenv("EDITION_INSTANCE_ID", "prod-eu-1")
+    named = EditionSettings(secret_key=key_a, **common)
+
+    assert re.fullmatch(r"[0-9a-f]{12}", a.instance_id)
+    assert a.instance_id == again.instance_id != other.instance_id
+    assert named.instance_id == "prod-eu-1"

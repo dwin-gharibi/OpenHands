@@ -1,5 +1,7 @@
 import base64
 import binascii
+import hashlib
+import hmac
 from functools import lru_cache
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -30,6 +32,11 @@ def _decode_secret_key(raw: str) -> bytes:
     return key
 
 
+def _derive_instance_id(secret_key: bytes) -> str:
+    """Stable per installation (it follows the secret key) and reveals nothing about the key."""
+    return hmac.new(secret_key, b"edition/instance-id", hashlib.sha256).hexdigest()[:12]
+
+
 class EditionSettings(BaseSettings):
     model_config = SettingsConfigDict(
         env_prefix="EDITION_", extra="ignore", hide_input_in_errors=True
@@ -45,6 +52,10 @@ class EditionSettings(BaseSettings):
     internal_port: int = 8081
     internal_hostname: str = "gateway"
     gateway_container: str | None = None
+    # Labels every Docker resource this installation creates (``edition.instance``), so cleanup
+    # and the orphan sweep never touch another installation's workspaces on a shared daemon.
+    # Default: derived from the secret key.
+    instance_id: str = ""
     canvas_dir: Path | None = None
 
     workspace_image: str = "ghcr.io/openhands/agent-canvas:1.47.0"
@@ -83,6 +94,7 @@ class EditionSettings(BaseSettings):
             self.allowed_origins = [f"{parts.scheme}://{parts.netloc}"]
         if self.gateway_container is None:
             self.gateway_container = _default_gateway_container()
+        self.instance_id = self.instance_id.strip() or _derive_instance_id(self.secret_key_bytes())
         return self
 
 

@@ -3,7 +3,9 @@
 Per workspace: container ``oh-ws-<id>`` running the pinned image unmodified, its own bridge
 network ``oh-ws-<id>`` on a /28 from ``docker_subnet_pool``, and two named volumes,
 ``oh-ws-<id>-home`` (``/home/openhands/.openhands``) and ``oh-ws-<id>-projects`` (``/projects``).
-Everything carries the label ``edition.managed=true`` plus the workspace, user and org ids.
+Everything carries ``edition.managed=true``, ``edition.instance=<instance_id>`` and the workspace,
+user and org ids. Listing, the orphan sweep and ``cleanup_all`` only see this installation's
+resources, so several installations (or test runs) can share a daemon.
 
 Docker mode (``gateway_container`` set): the gateway container joins each workspace network
 under the alias ``internal_hostname``, and URLs use the container name. Host mode (tests, dev):
@@ -34,12 +36,12 @@ from .driver import ContainerStatus, WorkspaceDriverError, WorkspaceNotRunningEr
 log = logging.getLogger("edition.workspaces")
 
 MANAGED_LABEL = "edition.managed"
+INSTANCE_LABEL = "edition.instance"
 WORKSPACE_LABEL = "edition.workspace_id"
 USER_LABEL = "edition.user_id"
 ORG_LABEL = "edition.org_id"
 # Hash of the image and environment the container was created with; a mismatch recreates it.
 SPEC_LABEL = "edition.spec"
-MANAGED_FILTER = {"label": f"{MANAGED_LABEL}=true"}
 
 INGRESS_PORT = 8000
 EDITOR_PORT = 8001
@@ -100,6 +102,16 @@ class DockerWorkspaceDriver:
     def host_mode(self) -> bool:
         return not self._settings.gateway_container
 
+    @property
+    def label_filter(self) -> dict[str, list[str]]:
+        """Docker ``filters`` matching this installation's resources only."""
+        return {
+            "label": [
+                f"{MANAGED_LABEL}=true",
+                f"{INSTANCE_LABEL}={self._settings.instance_id}",
+            ]
+        }
+
     def _docker(self) -> Any:
         with self._client_lock:
             if self._client is None:
@@ -129,8 +141,15 @@ class DockerWorkspaceDriver:
     async def remove_by_id(self, workspace_id: str, keep_volumes: bool = True) -> list[str]:
         return await asyncio.to_thread(self._remove, workspace_id, keep_volumes)
 
+    async def attach(self, ws: Workspace) -> None:
+        if not self.host_mode:
+            await asyncio.to_thread(self._attach, ws.id)
+
     async def managed_workspace_ids(self) -> set[str]:
         return await asyncio.to_thread(self._managed_ids)
+
+    async def running_workspace_ids(self) -> set[str]:
+        return await asyncio.to_thread(self._running_ids)
 
     async def cleanup_all(self) -> None:
         await asyncio.to_thread(self._cleanup_all)
@@ -141,6 +160,7 @@ class DockerWorkspaceDriver:
         client = self._docker()
         labels = {
             MANAGED_LABEL: "true",
+            INSTANCE_LABEL: self._settings.instance_id,
             WORKSPACE_LABEL: ws_id,
             USER_LABEL: user_id,
             ORG_LABEL: org_id,
@@ -195,8 +215,14 @@ class DockerWorkspaceDriver:
         except APIError as exc:
             if exc.status_code != 409:
                 raise
-            # A concurrent start created it between our lookup and our create: use that one.
-            return client.containers.get(container_name(ws_id))
+        # The name was taken between our lookup and our create. A concurrent start made the
+        # same container: use it. Anything else (older keys, image or settings): replace it.
+        existing = client.containers.get(container_name(ws_id))
+        if existing.labels.get(SPEC_LABEL) == spec:
+            return existing
+        log.info("Replacing a conflicting container of workspace %s", ws_id)
+        existing.remove(force=True)
+        return client.containers.create(**kwargs)
 
     def _ensure_network(self, client: Any, ws_id: str, labels: dict[str, str]) -> Any:
         name = network_name(ws_id)
@@ -236,6 +262,9 @@ class DockerWorkspaceDriver:
                     used.add(config["Subnet"])
         return used
 
+    def _attach(self, ws_id: str) -> None:
+        self._connect_gateway(self._docker().networks.get(network_name(ws_id)))
+
     def _connect_gateway(self, network: Any) -> None:
         try:
             network.connect(
@@ -250,7 +279,9 @@ class DockerWorkspaceDriver:
             {
                 "image": self._settings.workspace_image,
                 "env": env,
-                "gateway_container": self._settings.gateway_container,
+                # The mode, not the gateway's container name: a recreated gateway container
+                # must not recreate every workspace.
+                "host_mode": self.host_mode,
                 "internal_hostname": self._settings.internal_hostname,
             },
             sort_keys=True,
@@ -327,25 +358,30 @@ class DockerWorkspaceDriver:
 
     def _managed_ids(self) -> set[str]:
         client = self._docker()
+        ours = self.label_filter
         ids = {
-            c.labels.get(WORKSPACE_LABEL)
-            for c in client.containers.list(all=True, filters=MANAGED_FILTER)
+            c.labels.get(WORKSPACE_LABEL) for c in client.containers.list(all=True, filters=ours)
         }
-        for network in client.networks.list(filters=MANAGED_FILTER):
+        for network in client.networks.list(filters=ours):
             ids.add((network.attrs.get("Labels") or {}).get(WORKSPACE_LABEL))
         ids.discard(None)
         return ids
 
+    def _running_ids(self) -> set[str]:
+        running = self._docker().containers.list(filters=self.label_filter)  # running ones only
+        return {c.labels.get(WORKSPACE_LABEL) for c in running} - {None}
+
     def _cleanup_all(self) -> None:
         client = self._docker()
-        for container in client.containers.list(all=True, filters=MANAGED_FILTER):
+        ours = self.label_filter
+        for container in client.containers.list(all=True, filters=ours):
             try:
                 container.remove(force=True)
             except NotFound:
                 pass
-        for network in client.networks.list(filters=MANAGED_FILTER):
+        for network in client.networks.list(filters=ours):
             self._remove_network(client, network.name)
-        for volume in client.volumes.list(filters=MANAGED_FILTER):
+        for volume in client.volumes.list(filters=ours):
             try:
                 volume.remove(force=True)
             except NotFound:

@@ -1,8 +1,17 @@
-"""Workspace maintenance, every minute: stop workspaces whose person lost access, sweep orphaned
-containers, mark running rows whose container died as stopped, and stop idle workspaces.
+"""Workspace maintenance. At startup the gateway re-joins every running workspace's network; then,
+every minute, one pass lists this installation's running containers once and:
+
+1. stops the workspaces of people who lost access;
+2. sweeps containers and networks that have no row (keeping their volumes);
+3. stops containers that run although their row says they should not (stopped, a stale start,
+   a failed start past its grace);
+4. re-joins the gateway to every running workspace's network (Docker mode);
+5. marks running rows whose container died as stopped;
+6. stops idle workspaces.
 
 A workspace counts as idle only when all of these hold; when a check cannot be made, it keeps
-running:
+running. The stop is a compare-and-set that also requires ``last_active_at`` to be no newer than
+the cutoff, so activity during the checks keeps the workspace running:
 
 - ``last_active_at`` is older than ``workspace_idle_minutes``;
 - no conversation is ``running`` or ``waiting_for_confirmation``;
@@ -46,7 +55,7 @@ async def stop_idle(manager: "WorkspaceManager") -> list[str]:
                 exc_info=True,
             )
             continue
-        if not busy and await manager.stop(ws):
+        if not busy and await manager.stop(ws, idle_before=cutoff):
             log.info("Stopped idle workspace %s", ws.id)
             stopped.append(ws.id)
     return stopped
@@ -86,10 +95,13 @@ def _scheduled(automation: dict[str, Any]) -> bool:
 
 async def tick(manager: "WorkspaceManager") -> None:
     """One maintenance pass. Each step runs even when an earlier one fails."""
+    running = await manager.list_running()  # once per tick; None when Docker cannot be asked
     steps = (
-        ("stop workspaces without access", manager.stop_revoked),
+        ("stop workspaces without access", lambda: manager.stop_revoked(running_ids=running)),
         ("sweep orphaned containers", manager.sweep_orphans),
-        ("reconcile running workspaces", manager.reconcile),
+        ("stop stray containers", lambda: manager.stop_strays(running)),
+        ("re-attach the gateway", lambda: manager.reattach(running)),
+        ("reconcile running workspaces", lambda: manager.reconcile(running)),
         ("stop idle workspaces", lambda: stop_idle(manager)),
     )
     for name, step in steps:
@@ -100,7 +112,12 @@ async def tick(manager: "WorkspaceManager") -> None:
 
 
 async def run_idle_loop(manager: "WorkspaceManager", interval_s: float = TICK_INTERVAL_S) -> None:
-    """Run ``tick`` every ``interval_s`` until cancelled; log failures and keep going."""
+    """Re-join the gateway to running workspaces, then run ``tick`` every ``interval_s`` until
+    cancelled; log failures and keep going."""
+    try:
+        await manager.reattach()  # a recreated gateway container is on no workspace network
+    except Exception:
+        log.exception("Could not re-attach the gateway to running workspaces")
     while True:
         await asyncio.sleep(interval_s)
         try:

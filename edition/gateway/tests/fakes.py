@@ -5,7 +5,7 @@ import asyncio
 import ipaddress
 import json
 import uuid
-from collections.abc import Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -39,6 +39,11 @@ class FakeDriver:
         self.envs: list[dict[str, str]] = []
         self.calls: list[tuple[str, str]] = []
         self.fail_start: BaseException | None = None
+        self.fail_status: BaseException | None = None
+        self.start_hook: Callable[[], Awaitable[None]] | None = None  # awaited inside start()
+        self.stop_delay = 0.0
+        self.stops_in_flight = 0
+        self.max_stops_in_flight = 0
 
     @staticmethod
     def volume_names(workspace_id: str) -> list[str]:
@@ -56,6 +61,8 @@ class FakeDriver:
     async def start(self, ws, env: Mapping[str, str]) -> str:
         self.start_calls.append(ws.id)
         self.calls.append(("start", ws.id))
+        if self.start_hook is not None:
+            await self.start_hook()
         if self.fail_start is not None:
             raise self.fail_start
         self.networks.add(ws.id)
@@ -71,12 +78,27 @@ class FakeDriver:
 
     async def stop(self, ws) -> None:
         self.calls.append(("stop", ws.id))
-        if ws.id in self.containers:
-            self.containers[ws.id].status = "stopped"
+        self.stops_in_flight += 1
+        self.max_stops_in_flight = max(self.max_stops_in_flight, self.stops_in_flight)
+        try:
+            if self.stop_delay:
+                await asyncio.sleep(self.stop_delay)
+            if ws.id in self.containers:
+                self.containers[ws.id].status = "stopped"
+        finally:
+            self.stops_in_flight -= 1
 
     async def status(self, ws) -> str:
+        if self.fail_status is not None:
+            raise self.fail_status
         container = self.containers.get(ws.id)
         return "missing" if container is None else container.status
+
+    async def attach(self, ws) -> None:
+        self.calls.append(("attach", ws.id))
+
+    async def running_workspace_ids(self) -> set[str]:
+        return {ws_id for ws_id, c in self.containers.items() if c.status == "running"}
 
     async def ingress_url(self, ws) -> str:
         return f"http://oh-ws-{ws.id}:8000"
@@ -144,7 +166,8 @@ class FakeIngress:
     State is kept per ``host:port``, so each workspace has its own Agent Server. The profile
     endpoints follow ``profiles_router.py`` and ``agent_profiles_router.py``: listing agent
     profiles seeds and activates ``default`` when no profile is active, referencing the active LLM
-    profile or, without one, the dangling name ``default``.
+    profile or, without one, the dangling name ``default``. ``hook``, when set, is awaited with
+    each recorded request before it is answered: tests use it to act mid-request.
     """
 
     def __init__(self) -> None:
@@ -153,6 +176,7 @@ class FakeIngress:
         self.delay = 0.0
         self.in_flight = 0
         self.max_in_flight = 0
+        self.hook: Callable[[Recorded], Awaitable[None]] | None = None
         self.transport = httpx.MockTransport(self._handle)
 
     def server(self, host: str) -> FakeAgentServer:
@@ -167,19 +191,15 @@ class FakeIngress:
     async def _handle(self, request: httpx.Request) -> httpx.Response:
         host = request.url.netloc.decode()
         body = json.loads(request.content) if request.content else None
-        self.requests.append(
-            Recorded(
-                request.method,
-                host,
-                request.url.path,
-                dict(request.url.params),
-                request.headers,
-                body,
-            )
+        recorded = Recorded(
+            request.method, host, request.url.path, dict(request.url.params), request.headers, body
         )
+        self.requests.append(recorded)
         self.in_flight += 1
         self.max_in_flight = max(self.max_in_flight, self.in_flight)
         try:
+            if self.hook is not None:
+                await self.hook(recorded)
             if self.delay:
                 await asyncio.sleep(self.delay)
             return self._route(self.server(host), request.method, request.url.path, body, request)
@@ -266,15 +286,22 @@ def api_error(status: int, explanation: str, cls: type[APIError] = APIError) -> 
     return cls(f"{status} error", response=response, explanation=explanation)
 
 
-def _label_filter(filters: Mapping[str, str] | None) -> tuple[str, str] | None:
+def _label_filter(filters: Mapping[str, Any] | None) -> list[tuple[str, str | None]]:
+    """Docker's label filter: ``key`` or ``key=value``, one or a list, all of which must match."""
     if not filters or "label" not in filters:
-        return None
-    key, _, value = filters["label"].partition("=")
-    return key, value
+        return []
+    values = filters["label"]
+    pairs = []
+    for value in [values] if isinstance(values, str) else values:
+        key, sep, wanted = value.partition("=")
+        pairs.append((key, wanted if sep else None))
+    return pairs
 
 
-def _matches(labels: Mapping[str, str], wanted: tuple[str, str] | None) -> bool:
-    return wanted is None or labels.get(wanted[0]) == wanted[1]
+def _matches(labels: Mapping[str, str], wanted: list[tuple[str, str | None]]) -> bool:
+    return all(
+        key in labels if value is None else labels.get(key) == value for key, value in wanted
+    )
 
 
 class FakeDockerContainer:
@@ -390,7 +417,7 @@ class _Containers:
         self._d.container_map[name] = container
         return container
 
-    def list(self, all: bool = False, filters: Mapping[str, str] | None = None) -> list:
+    def list(self, all: bool = False, filters: Mapping[str, Any] | None = None) -> list:
         wanted = _label_filter(filters)
         return [
             c
@@ -426,7 +453,7 @@ class _Networks:
         self._d.network_map[name] = network
         return network
 
-    def list(self, filters: Mapping[str, str] | None = None) -> list:
+    def list(self, filters: Mapping[str, Any] | None = None) -> list:
         wanted = _label_filter(filters)
         return [n for n in self._d.network_map.values() if _matches(n.labels, wanted)]
 
@@ -445,7 +472,7 @@ class _Volumes:
             raise api_error(404, f"get {name}: no such volume", NotFound)
         return self._d.volume_map[name]
 
-    def list(self, filters: Mapping[str, str] | None = None) -> list:
+    def list(self, filters: Mapping[str, Any] | None = None) -> list:
         wanted = _label_filter(filters)
         return [v for v in self._d.volume_map.values() if _matches(v.attrs["Labels"], wanted)]
 

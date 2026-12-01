@@ -45,10 +45,20 @@ class WorkspaceDriver(Protocol):
         """``remove`` for a workspace that may have no row any more."""
         ...
 
+    async def attach(self, ws: Workspace) -> None:
+        """Make sure the gateway can reach the workspace (idempotent). In Docker mode this
+        re-joins the gateway container to the workspace network, e.g. after the gateway
+        container was recreated; otherwise it does nothing."""
+        ...
+
     async def managed_workspace_ids(self) -> set[str]:
-        """Workspace ids named by managed containers and networks (not volumes)."""
+        """Workspace ids named by this installation's containers and networks (not volumes)."""
+        ...
+
+    async def running_workspace_ids(self) -> set[str]:
+        """Workspace ids of this installation's running containers."""
         ...
 
     async def cleanup_all(self) -> None:
-        """Remove every managed container, network and volume. For tests and e2e."""
+        """Remove every container, network and volume of this installation. For tests and e2e."""
         ...

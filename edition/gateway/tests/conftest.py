@@ -10,6 +10,10 @@ from edition_gateway.app import GatewayState, create_internal_app, create_public
 from edition_gateway.settings import EditionSettings
 from fakes import FakeDriver, FakeIngress
 
+# One random installation id per test run: Docker resources a run creates carry it, so its
+# cleanup never touches another run's or a real gateway's workspaces.
+TEST_INSTANCE_ID = f"test-{uuid.uuid4().hex[:8]}"
+
 
 @pytest.fixture
 async def database_url(tmp_path):
@@ -36,6 +40,7 @@ def settings(database_url) -> EditionSettings:
         public_url="http://testserver",
         secret_key="BwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyAhIiMkJSY=",
         database_url=database_url,
+        instance_id=TEST_INSTANCE_ID,
     )
 
 
