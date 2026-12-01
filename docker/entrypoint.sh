@@ -322,23 +322,30 @@ export OH_SECRET_KEY
 # API key — generate one if not provided so the image doesn't run wide-open
 # by default. LOCAL_BACKEND_API_KEY is the single user-facing env var.
 # Persisted so restarts reuse the same key.
+# >>> docker-api-key
 API_KEY_FILE="${STATE_DIR}/api-key.txt"
 
-if [ -z "${LOCAL_BACKEND_API_KEY:-}" ] && [ -z "${OH_SESSION_API_KEYS_0:-}" ]; then
-  if [ -f "$API_KEY_FILE" ]; then
-    if ! LOCAL_BACKEND_API_KEY="$(cat "$API_KEY_FILE" 2>&1)"; then
-      log_error "Cannot read persisted session key: $API_KEY_FILE (uid $(id -u)). Check ownership and permissions; keep the key private."
-      exit 1
+# The agent-server only reads OH_SESSION_API_KEYS_*, so a user-supplied
+# LOCAL_BACKEND_API_KEY must be exported there too; otherwise the agent-server
+# starts with no key and serves its API unauthenticated.
+if [ -z "${OH_SESSION_API_KEYS_0:-}" ]; then
+  if [ -z "${LOCAL_BACKEND_API_KEY:-}" ]; then
+    if [ -f "$API_KEY_FILE" ]; then
+      if ! LOCAL_BACKEND_API_KEY="$(cat "$API_KEY_FILE" 2>&1)"; then
+        log_error "Cannot read persisted session key: $API_KEY_FILE (uid $(id -u)). Check ownership and permissions; keep the key private."
+        exit 1
+      fi
+    else
+      LOCAL_BACKEND_API_KEY="$(head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n')"
+      mkdir -p "$(dirname "$API_KEY_FILE")"
+      printf '%s' "$LOCAL_BACKEND_API_KEY" > "$API_KEY_FILE"
+      chmod 600 "$API_KEY_FILE"
+      log "Generated API key (persisted to $API_KEY_FILE)"
     fi
-  else
-    LOCAL_BACKEND_API_KEY="$(head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n')"
-    mkdir -p "$(dirname "$API_KEY_FILE")"
-    printf '%s' "$LOCAL_BACKEND_API_KEY" > "$API_KEY_FILE"
-    chmod 600 "$API_KEY_FILE"
-    log "Generated API key (persisted to $API_KEY_FILE)"
   fi
   export OH_SESSION_API_KEYS_0="$LOCAL_BACKEND_API_KEY"
 fi
+# <<< docker-api-key
 
 # Both backends share the same API key value and the same `X-Session-API-Key`
 # header for authentication.  Default OPENHANDS_AUTOMATION_API_KEY to the
