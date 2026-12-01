@@ -158,7 +158,8 @@ Upstream files touched, each with a small change only:
     - `bootstrap_admin_email: str | None`
     - `bootstrap_admin_password: SecretStr | None`
     - `bootstrap_org_name: str = 'Default'`
-    - `cookie_name: str = 'oh_mu_session'`
+    - `cookie_name: str = 'openhands_auth'`. This exact name is required: the automation service forwards this cookie to `GET /api/v1/users/me`.
+    - `service_api_key: SecretStr | None`. Shared with the automation service as `AUTOMATION_SERVICE_KEY`; it authenticates `/api/service/*`.
     - `cookie_secure: bool | None = None`, which means: derive from `public_url` scheme
   - `get_mu_settings() -> MultiUserSettings`, cached.
   - `MultiUserBase(DeclarativeBase)` with its own `MetaData(naming_convention=...)`.
@@ -377,6 +378,11 @@ async def test_device_flow_states(db_session, frozen_time):
   - `get_mcp_api_key` returns a per-user key (an `ApiKey` named `mcp`, user-wide, created lazily).
   - `get_effective_org_id` returns `org.id`.
   - `get_for_user(user_id)` builds the same auth with `org=user.default_org`, for background jobs.
+- `MultiUserAuthUserContext(AuthUserContext)`, exposing:
+  - `get_effective_org_id()`;
+  - `get_identity() -> RequestIdentity`;
+  - `get_sandbox_owner_labels() -> dict[str,str]` (used in Task 10).
+- Its injector, `MultiUserAuthUserContextInjector(AuthUserContextInjector)`, is selected with `OH_USER_KIND=openhands.multi_user.auth.user_auth.MultiUserAuthUserContextInjector`. It reuses a preset `state.user_context` exactly as upstream does.
 - FastAPI dependencies:
   - `require_identity() -> RequestIdentity` (401 if missing)
   - `require_org(path_org_id: str) -> RequestIdentity`: the identity re-resolved for the path org, ignoring `X-Org-Id`. A bound key on another org gets 403.
@@ -733,6 +739,45 @@ async def test_device_flow_states(db_session, frozen_time):
 - [ ] **Step 3: Implement.**
 - [ ] **Step 4: Run them.** Expect PASS.
 - [ ] **Step 5: Commit** with `feat(multi-user): web client flags, strict CORS, proxy-aware rate limit`.
+
+### Task 11b: Calls the automation service makes (users/me, service keys, membership)
+
+**Files:**
+- Create:
+  - `openhands/multi_user/routes/automation_compat_routes.py`
+  - `routes/service_routes.py`
+- Modify: `app.py`. Insert the multi-user `/api/v1/users/me` route **ahead of** the upstream route of the same path, so the first match wins.
+- Test: `tests/unit/multi_user/test_automation_compat.py`
+
+**Interfaces** (the contract comes from `automation/openhands/automation/auth.py`, `utils/api_key.py`, `utils/enterprise_client.py`, all MIT):
+
+| Method + path | Auth | Response |
+|---|---|---|
+| `GET /api/v1/users/me` | Bearer key, the `openhands_auth` cookie, or `X-Org-Id` | `{id, org_id, email, role, permissions:[...], llm_profiles:{profiles:{<name>:{model}}, active}}` plus the upstream `UserInfo` settings fields. A key bound to an org resolves to that org **without** `X-Org-Id`. |
+| `GET /api/v1/users/me?expose_secrets=true` | `X-Session-API-Key` of a RUNNING sandbox owned by the caller | Upstream behaviour (LLM fields, `mcp_config`). Phase 4 rewrites the LLM fields to the gateway. |
+| `POST /api/service/users/{user_id}/orgs/{org_id}/api-keys` `{name}` | `X-Service-API-Key` | `{"key"}`: a key bound to that org, expiring in 24 h, named `automation:<name>`. 401 for a wrong service key; 404 or 403 when the user is not an active member. |
+| `GET /api/service/users/{user_id}/orgs/{org_id}/membership` | `X-Service-API-Key` | `{user_id, org_id, account_type:"human", role, status}`, or 404. |
+| `POST /api/service/users/{user_id}/orgs/{org_id}/secret-lookups` | `X-Service-API-Key` | 404 `{"detail":"Not Found"}`, which the service reads as "unsupported". |
+| `POST /api/service/orgs/{org_id}/factories/{factory_id}/deleted` | `X-Service-API-Key` | 204 |
+| `GET /api/agent-profiles` | identity | `{profiles: [], active_agent_profile_id: null}` (full profiles come in phase 4) |
+| `GET /api/agent-profiles/{name}` | identity | 404 |
+
+- `require_service_key`: compares `X-Service-API-Key` in constant time with `MultiUserSettings.service_api_key`. If no key is configured, every `/api/service/*` route returns 404.
+
+- [ ] **Step 1: Write failing tests:**
+  - `test_users_me_shape_for_automation_service`: `id` and `org_id` are UUID strings, and `permissions` contains `view_automations`.
+  - `test_users_me_org_bound_key_without_header`
+  - `test_users_me_with_openhands_auth_cookie`
+  - `test_service_key_mint_requires_service_key`: a missing or wrong key gives 401.
+  - `test_service_key_mint_non_member_404`
+  - `test_minted_key_works_and_is_org_bound`
+  - `test_membership_lookup`
+  - `test_secret_lookups_unsupported_404`
+  - `test_agent_profiles_empty`
+- [ ] **Step 2: Run them.** Expect FAIL.
+- [ ] **Step 3: Implement.**
+- [ ] **Step 4: Run them.** Expect PASS. Also run the automation service's own `tests/test_auth.py` against a live server in the phase 2 harness.
+- [ ] **Step 5: Commit** with `feat(multi-user): automation service compatibility endpoints`.
 
 ### Task 12: Phase 1 integration test, Canvas compatibility audit, patch export
 

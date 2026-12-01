@@ -386,21 +386,91 @@ multi-user mode.
 - Concurrent calls can overshoot a limit by at most the cost of the calls
   already in flight. That is accepted and documented.
 
-## 9. Bots
+## 9. Bots and automations
 
-To be finalised from the automation/extensions research. Direction:
+What the free automation service does today:
 
-- Inbound webhooks, signature checks, event parsing, routing follow-ups to the
-  same conversation, and dispatch all belong to the **automation service**,
-  which already has these for Slack, GitHub, Jira Data Center, Azure DevOps and
-  Bitbucket, per org.
-- Ready-made bot automations and the tools agents use to reply belong to
-  **extensions**.
-- The edition adds:
-  - Telegram and Zulip sources;
-  - "mention → reply in thread" automations for all five platforms;
-  - a way to map a chat user to an OpenHands user, so the run is charged to the
-    right person.
+- It runs every job as the automation's owner, never as the person who sent a
+  message.
+- It never posts replies back to chat.
+- No catalog entry is an event-driven "mention → reply → follow-up" bot.
+
+OpenHands' own always-on chat bots are native integrations in its (closed)
+server. The edition follows that split.
+
+### 9.1 Chat and mention bots (native, in `openhands.multi_user.bots`)
+
+**Per-org bot installations:**
+
+| Platform | Credentials | How events arrive |
+|---|---|---|
+| Telegram | bot token, webhook secret | webhook with the `X-Telegram-Bot-Api-Secret-Token` header, or `getUpdates` long polling |
+| Zulip | site, bot email, API key, outgoing-webhook token | outgoing webhook with a body token, or the events API long polling |
+| Slack | bot token, signing secret, optional app token | Events API with the `v0` signature, or Socket Mode |
+| GitLab | base URL, bot token, webhook secret | note (comment) webhooks with `X-Gitlab-Token` or GitLab 19 signing |
+| Jira Cloud | site, API token, webhook secret | `comment_created` webhooks with the `X-Hub-Signature` HMAC |
+
+- Credentials are encrypted and stay on the server, never in sandboxes.
+- The polling and socket modes need no public URL.
+
+**Identity linking:** someone who isn't linked yet and messages the bot gets a
+one-time link. They open it while signed in and confirm. The server records
+`(installation, external user id) → (user, org)`. GitLab and Jira can also link
+automatically by verified email if the admin allows it.
+
+**Flow:**
+
+1. The server verifies the webhook and deduplicates it by delivery id.
+2. It ignores the bot's own messages and checks the platform's admission rules:
+   the allowed chats, streams, channels or projects.
+3. It maps the sender to a linked member of the org.
+4. A thread key (chat + thread, stream + topic, channel + `thread_ts`,
+   project + issue/MR, issue key) maps to a conversation. The first message
+   starts a conversation as that member; later ones are sent into it.
+5. A callback processor posts a short acknowledgement at once, then the
+   agent's final answer to the same thread. Long answers are split to fit the
+   platform's limits.
+6. Runs are the member's own: their budget, their permissions, their separate
+   chat. The chat appears in their Canvas list, tagged with the platform.
+7. The bot answers in-thread with a clear message when:
+   - the sender is not linked;
+   - the org has hit its budget;
+   - bots are disabled for the org.
+
+**Admin UI (Canvas):** Bots pages for adding an installation, testing the
+connection, seeing the webhook URL and secret once, choosing allowed
+channels/chats, listing linked people, and an activity log.
+
+### 9.2 Automations
+
+The automation service runs unchanged in multi-user ("cloud") mode against the
+edition server. The server implements the calls it makes:
+
+- **`GET /api/v1/users/me`:**
+  - `{id, org_id, email, role, permissions, llm_profiles}`;
+  - Bearer key, the `openhands_auth` cookie, or `X-Org-Id`;
+  - the sandbox session key with `expose_secrets=true` for in-sandbox runners.
+- **Service endpoints** authenticated with `X-Service-API-Key`:
+  - `POST /api/service/users/{user}/orgs/{org}/api-keys` (per-run, org-scoped);
+  - `GET .../membership`;
+  - `secret-lookups` and `factories/{id}/deleted`, which answer 404 or 204
+    until needed.
+- **The conversation, sandbox, settings, secrets and events routes**, isolated
+  per user. These are the ones catalog bundles call, plus
+  `/api/agent-profiles` and `POST /api/v1/mcp/servers/{name}/call-tool`.
+- **Additions in the automation service (patch):**
+  - a `header_token` verifier for Telegram;
+  - a `zulip_token` body-token verifier, which redacts the token before
+    storing the event;
+  - a `zulip_message` acknowledgement;
+  - so Telegram and Zulip messages can trigger automations as custom webhook
+    sources, the same way Teams does.
+- **Additions in extensions (patch):**
+  - `integrations/catalog/telegram.json` and `zulip.json`;
+  - `skills/telegram` and `skills/zulip` (send messages);
+  - automation templates: a Telegram/Zulip notifier for any automation result.
+- **Routing:** `/api/automation/*` on the public host goes to the automation
+  service, which is where Canvas already calls it.
 
 ## 10. Sandbox isolation
 
@@ -474,19 +544,31 @@ To be finalised from the automation/extensions research. Direction:
 
 ## 13. Phases
 
-Each phase is usable on its own and ends with its tests green.
+Each phase is usable on its own. A phase is done only when all three hold:
+
+- its unit tests are green;
+- its Canvas screens ship with it;
+- its end-to-end tests pass on the real stack: Postgres, the server, the
+  automation service, the built Canvas in a real browser, Docker sandboxes
+  running the real agent server, a scripted test LLM, and Keycloak for SSO.
+  Bots are tested against faithful stand-in Telegram, Zulip, Slack, GitLab and
+  Jira APIs.
 
 1. Multi-user core: accounts, orgs, roles, API keys, sessions, device flow,
-   separate chats per user, sharing with people and with the org, the
-   Canvas-compatible API.
-2. SSO: OIDC and SAML.
-3. Provider keys, LLM gateway, budgets, usage.
-4. Teams: team budgets and team sharing.
-5. Sandbox isolation: hardening, network isolation, Kubernetes policies.
-6. Bots: Telegram, Zulip, Slack, GitLab, Jira.
-7. Canvas admin UI. Screens ship with the phase they belong to when practical.
-8. Packaging: Compose, installer, Helm.
-9. Full end-to-end suite and documentation.
+   separate chats per user, sharing, the Canvas-compatible API, and the calls
+   the automation service needs.
+2. Runnable stack and end-to-end harness: Compose, Caddy, Canvas locked to the
+   host (cookie sign-in), the scripted LLM, the Playwright suite, the first
+   admin screens (members, invitations, API keys).
+3. SSO: OIDC and SAML, with Keycloak in the end-to-end suite.
+4. Provider keys, LLM gateway, budgets, usage, plus their screens.
+5. Teams: team budgets and team sharing, plus their screens.
+6. Sandbox isolation: hardening, per-sandbox networks, Kubernetes policies,
+   with end-to-end proof that sandboxes cannot reach each other or the platform.
+7. Bots: Telegram, Zulip, Slack, GitLab, Jira (native), plus automation
+   sources and extensions entries, plus Bots screens.
+8. Kubernetes: Helm chart, installer script, docs.
+9. Final full-suite run, documentation, and export of patches to the fork.
 
 ## 14. Left to the builder
 
