@@ -44,7 +44,9 @@ async def instance_identity(
 ) -> RequestIdentity:
     """The caller, authenticated but bound to no org: ``X-Org-Id`` and the session's org are
     ignored, so it works while the caller's org is suspended. Org-bound API keys get 403
-    unless ``allow_bound_key``. 401 without a credential; CSRF enforced."""
+    unless ``allow_bound_key``; an allowed bound key must still be usable in its org (active
+    org and membership, no other ``X-Org-Id``), else the usual 403.
+    401 without a credential; CSRF enforced."""
     identity = await resolve_identity(
         request, db, request.app.state.gateway.settings, select_org=False
     )

@@ -184,6 +184,11 @@ async def accept_invitation(
             return invite_error(message, status)
         return JSONResponse({"detail": message}, status_code=status)
 
+    # A key must never become a browser session: only a signed-in session (or no credential)
+    # may accept. Checked before anything is read or changed, so the invitation stays open.
+    if identity is not None and identity.auth != "session":
+        return refuse(403, "API keys cannot accept invitations")
+
     invitations = InvitationService(db)
     invitation = await invitations.get_valid(token) if token else None
     if invitation is None:

@@ -93,7 +93,11 @@ async def resolve_identity(
         raise UserSuspendedError()
     if select_org:
         org, membership = await _resolve_org(request, db, user, session, api_key, org_id)
-    else:  # instance-level routes: no org is selected, whatever the headers or session say
+    else:
+        # Instance-level routes select no org, whatever the headers or session say. A bound
+        # key still must be usable in its org (and name no other): same 403s as elsewhere.
+        if api_key is not None and api_key.org_id is not None:
+            await _resolve_org(request, db, user, session, api_key, None)
         org, membership = None, None
     if org is None:
         permissions = NO_PERMISSIONS

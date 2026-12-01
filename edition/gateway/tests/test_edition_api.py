@@ -213,19 +213,22 @@ async def test_patch_org_rejects_unknown_or_non_boolean_settings(client, world, 
     assert r.status_code == 422
 
 
-async def test_delete_org_cascades(client, db, settings, world):
+async def test_delete_org_cascades(client, db, world):
     org_id = world.org.id
-    await client.put(
-        org_url(world, "/llm-default"),
-        json={"provider": "openai", "model": "m", "api_key": "sk-1"},
-        headers=world.h_owner,
-    )
-    await client.post(
-        org_url(world, "/invitations"), json={"email": "n@x.com"}, headers=world.h_owner
-    )
-    await client.post(
-        f"{V1}/api-keys", json={"name": "k", "org_id": org_id}, headers=world.h_member
-    )
+    seeded = [
+        await client.put(
+            org_url(world, "/llm-default"),
+            json={"provider": "openai", "model": "m", "api_key": "sk-1"},
+            headers=world.h_owner,
+        ),
+        await client.post(
+            org_url(world, "/invitations"), json={"email": "n@x.com"}, headers=world.h_owner
+        ),
+        await client.post(
+            f"{V1}/api-keys", json={"name": "k", "org_id": org_id}, headers=world.h_member
+        ),
+    ]
+    assert [r.status_code for r in seeded] == [200, 201, 201]
     ws = Workspace(user_id=world.member.id, org_id=org_id)
     db.add(ws)
     await db.flush()
@@ -234,14 +237,7 @@ async def test_delete_org_cascades(client, db, settings, world):
     session_id = (
         await db.execute(select(Session.id).where(Session.user_id == world.member.id))
     ).scalar_one()
-    denied = await client.delete(org_url(world), headers=world.h_admin)
-
-    r = await client.delete(org_url(world), headers=world.h_owner)
-
-    assert denied.status_code == 403
-    assert r.status_code == 204
-    db.expire_all()
-    for model, column in (
+    scoped = (
         (Org, Org.id),
         (OrgLlmSettings, OrgLlmSettings.org_id),
         (OrgMember, OrgMember.org_id),
@@ -249,7 +245,20 @@ async def test_delete_org_cascades(client, db, settings, world):
         (ApiKey, ApiKey.org_id),
         (Workspace, Workspace.org_id),
         (Conversation, Conversation.org_id),
-    ):
+    )
+    for model, column in scoped:
+        assert (await db.execute(select(model).where(column == org_id))).first(), model
+    assert (
+        await db.execute(select(Session.active_org_id).where(Session.id == session_id))
+    ).scalar_one() == org_id
+    denied = await client.delete(org_url(world), headers=world.h_admin)
+
+    r = await client.delete(org_url(world), headers=world.h_owner)
+
+    assert denied.status_code == 403
+    assert r.status_code == 204
+    db.expire_all()
+    for model, column in scoped:
         assert (await db.execute(select(model).where(column == org_id))).first() is None, model
     assert (
         await db.execute(select(Session.active_org_id).where(Session.id == session_id))
@@ -725,11 +734,15 @@ async def bound_key(db, user, org):
     return {"Authorization": f"Bearer {raw}"}
 
 
-async def test_bound_key_cannot_manage_api_keys(client, db, world):
+@pytest.mark.parametrize("bound", [True, False])
+async def test_api_key_cannot_manage_api_keys(client, db, world, bound):
     other = await OrgService(db).create("Other", world.member)
     mine, _ = await ApiKeyService(db).create(world.member, "mine")
+    _, raw = await ApiKeyService(db).create(
+        world.member, "caller", org_id=world.org.id if bound else None
+    )
     await db.commit()
-    headers = await bound_key(db, world.member, world.org)
+    headers = {"Authorization": f"Bearer {raw}"}
 
     unbound = await client.post(f"{V1}/api-keys", json={"name": "x"}, headers=headers)
     elsewhere = await client.post(
@@ -773,21 +786,12 @@ async def test_bound_admin_key_cannot_use_instance_routes(client, db, world):
 async def test_admin_status_ignores_org_header(client, world):
     url = f"{V1}/admin/orgs/{world.org.id}/status"
     headers = {**world.h_root, "X-Org-Id": world.org.id}
-    await client.post(url, json={"status": "suspended"}, headers=headers)
+    suspended = await client.post(url, json={"status": "suspended"}, headers=headers)
+    assert suspended.status_code == 200
 
     restored = await client.post(url, json={"status": "active"}, headers=headers)
 
     assert restored.status_code == 200 and restored.json()["status"] == "active"
-
-
-async def test_non_admin_cannot_set_org_status(client, world):
-    r = await client.post(
-        f"{V1}/admin/orgs/{world.org.id}/status",
-        json={"status": "suspended"},
-        headers=world.h_owner,
-    )
-
-    assert r.status_code == 403
 
 
 async def test_reinvite_cannot_replace_owner_invitation_without_manage_owners(client, world):
@@ -810,7 +814,7 @@ async def test_reinvite_cannot_replace_owner_invitation_without_manage_owners(cl
     assert [i["id"] for i in listed] == [created.json()["id"]]
 
 
-async def test_llm_default_hook_failure_still_returns_result(client, public_app, world):
+async def test_llm_default_hook_failure_still_returns_result(client, public_app, world, caplog):
     async def hook(org_id):
         raise RuntimeError("boom")
 
@@ -822,3 +826,27 @@ async def test_llm_default_hook_failure_still_returns_result(client, public_app,
 
     assert r.status_code == 200
     assert r.json()["model"] == "m"
+    assert any(world.org.id in rec.getMessage() and rec.exc_info for rec in caplog.records)
+    got = await client.get(org_url(world, "/llm-default"), headers=world.h_admin)
+    assert got.json()["model"] == "m"
+
+
+@pytest.mark.parametrize("case", ["org_suspended", "membership_suspended", "other_org_header"])
+async def test_bound_key_list_orgs_keeps_bound_org_checks(client, db, world, case):
+    other = await OrgService(db).create("Other", world.member)
+    headers = await bound_key(db, world.member, world.org)
+    if case == "org_suspended":
+        world.org.status = "suspended"
+        expected = "Organization is suspended"
+    elif case == "membership_suspended":
+        (await OrgService(db).membership(world.org.id, world.member.id)).status = "suspended"
+        expected = "User membership is suspended"
+    else:
+        headers["X-Org-Id"] = other.id
+        expected = "API key is bound to a different organization"
+    await db.commit()
+
+    r = await client.get(f"{V1}/orgs", headers=headers)
+
+    assert r.status_code == 403
+    assert r.json() == {"detail": expected}

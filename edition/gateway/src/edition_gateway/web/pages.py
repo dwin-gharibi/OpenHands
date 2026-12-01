@@ -141,5 +141,7 @@ async def invite(
     if invitation is None:
         return invite_error("This invitation is invalid, expired or already used.", 404)
     org = await db.get(Org, invitation.org_id)
-    mode = await invite_mode(db, invitation, identity)
+    # An API key is not a signed-in person here: only a browser session can confirm.
+    session_identity = identity if identity is not None and identity.auth == "session" else None
+    mode = await invite_mode(db, invitation, session_identity)
     return invite_page(request, token, invitation, org, mode)

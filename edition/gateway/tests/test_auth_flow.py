@@ -6,6 +6,7 @@ from sqlalchemy import select
 
 from edition_gateway.bootstrap import bootstrap
 from edition_gateway.db.models import AuditEvent, OrgLlmSettings, Session
+from edition_gateway.identity.api_keys import ApiKeyService
 from edition_gateway.identity.clock import as_utc
 from edition_gateway.identity.invitations import InvitationService
 from edition_gateway.identity.orgs import OrgService
@@ -414,6 +415,33 @@ async def test_signed_in_user_accepts_second_org_invite_via_form(client, db):
     await db.refresh(session)
     assert session.active_org_id == other.id
     assert "set-cookie" not in r.headers  # same session continues
+
+
+@pytest.mark.parametrize("bound", [True, False])
+async def test_api_key_cannot_accept_invite_or_see_confirm_page(client, db, bound):
+    alice, own = await make_user(db)
+    bob = await UserService(db).create("bob@x.com", password=PASSWORD)
+    other = await OrgService(db).create("Other", bob)
+    _, raw = await InvitationService(db).create(other, "alice@x.com", "admin", bob)
+    _, key = await ApiKeyService(db).create(alice, "k", org_id=own.id if bound else None)
+    await db.commit()
+    bearer = {"Authorization": f"Bearer {key}"}
+
+    page = await client.get(f"/invite/{raw}", headers=bearer)
+    r = await client.post(ACCEPT, json={"token": raw}, headers=bearer)
+    form = await client.post(ACCEPT, data={"token": raw}, headers=bearer)
+
+    assert 'value="confirm"' not in page.text and "Accept invitation" not in page.text
+    for response in (r, form):
+        assert response.status_code == 403
+        assert "set-cookie" not in response.headers
+    assert r.json() == {"detail": "API keys cannot accept invitations"}
+    assert await OrgService(db).membership(other.id, alice.id) is None
+    assert (await db.execute(select(Session))).first() is None
+    cookie_raw = await login_cookie(client)
+    client.cookies.clear()
+    ok = await client.post(ACCEPT, data={"token": raw}, headers=cookie(cookie_raw))
+    assert ok.status_code == 303
 
 
 async def test_wrong_signed_in_user_cannot_accept_invite(client, db):
