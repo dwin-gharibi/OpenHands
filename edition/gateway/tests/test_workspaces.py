@@ -132,6 +132,8 @@ async def test_env_has_session_keys_webhook_dnt_no_automation_base_url(
         "1",
         "true",
     )
+    # Blank, so the image's entrypoint exports no PostHog key to any workspace process.
+    assert env["VITE_POSTHOG_API_KEY"] == ""
     assert "AUTOMATION_BASE_URL" not in env
 
 
@@ -318,10 +320,14 @@ async def test_llm_setup_profile_body_shape_and_agent_profile_ref(
         ("/api/profiles/org-default/activate", None),
         (
             "/api/agent-profiles/default",
-            {"agent_kind": "openhands", "llm_profile_ref": "org-default", "secret_refs": []},
+            {"agent_kind": "openhands", "llm_profile_ref": "org-default", "secret_refs": None},
         ),
         (f"/api/agent-profiles/{seeded['id']}/activate", {}),
     ]
+    # Tri-state refs: null means all of the person's saved items, [] would mean none.
+    agent_body = posts[2][1]
+    assert agent_body["secret_refs"] is None
+    assert all(agent_body.get(field) is None for field in ("integration_refs", "mcp_server_refs"))
     session = keys.session_key(gateway.crypto, ws)
     assert {r.headers.get("X-Session-API-Key") for r in ingress.for_host(host)} == {session}
     assert server.active_profile == "org-default"

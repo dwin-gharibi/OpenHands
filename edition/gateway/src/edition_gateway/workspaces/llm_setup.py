@@ -14,7 +14,9 @@ budget:
    when missing, and point it at ``org-default`` only when its reference is empty or dangling. Then
    activate it only when no agent profile is active or ``default`` already is; never switch away
    from another profile the person activated. The requests follow ``ensureMockLLMAgentProfile``
-   in ``tests/e2e/mock-llm/utils/mock-llm-helpers.ts``.
+   in ``tests/e2e/mock-llm/utils/mock-llm-helpers.ts``, except that the tri-state reference
+   fields are never ``[]``: for ``secret_refs`` (like ``integration_refs`` and
+   ``mcp_server_refs``) null means all of the person's saved items and ``[]`` means none.
 
 Every call carries ``X-Session-API-Key``. Errors name the request and status only, never a secret.
 """
@@ -40,7 +42,8 @@ def org_profile_body(llm_base_url: str, llm_key: str) -> dict[str, Any]:
 
 
 def agent_profile_body() -> dict[str, Any]:
-    return {"agent_kind": "openhands", "llm_profile_ref": ORG_PROFILE, "secret_refs": []}
+    # secret_refs null exposes all of the person's saved secrets; [] would hide every one.
+    return {"agent_kind": "openhands", "llm_profile_ref": ORG_PROFILE, "secret_refs": None}
 
 
 class _AgentServer:

@@ -143,7 +143,9 @@ class WorkspaceManager:
         internal = f"http://{self.settings.internal_hostname}:{self.settings.internal_port}"
         headers = {"X-Edition-Webhook-Token": webhook_token(self._crypto, ws)}
         # Phase 1 sets no AUTOMATION_BASE_URL. The 1.47.0 image ignores LOCAL_BACKEND_API_KEY
-        # alone, so the key also goes to OH_SESSION_API_KEYS_0.
+        # alone, so the key also goes to OH_SESSION_API_KEYS_0. The image's own env carries a
+        # PostHog key that its entrypoint exports to the Agent Server and automation whatever
+        # the do-not-track flags say; blanking it keeps every workspace process key-free.
         return {
             "OH_SESSION_API_KEYS_0": key,
             "LOCAL_BACKEND_API_KEY": key,
@@ -151,6 +153,7 @@ class WorkspaceManager:
             "OH_WEBHOOKS_0_HEADERS": json.dumps(headers, separators=(",", ":")),
             "DO_NOT_TRACK": "1",
             "VITE_DO_NOT_TRACK": "1",
+            "VITE_POSTHOG_API_KEY": "",
             "OH_ENABLE_VSCODE": "true",
         }
 

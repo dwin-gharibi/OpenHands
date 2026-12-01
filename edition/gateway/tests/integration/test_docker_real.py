@@ -19,6 +19,14 @@ from edition_gateway.workspaces.docker_driver import MANAGED_FILTER, container_n
 pytestmark = pytest.mark.docker
 
 MOUNTS = ("/home/openhands/.openhands", "/projects")
+# Every process's environment, one variable per line: any non-empty PostHog key, plus
+# DO_NOT_TRACK=1 as proof that the environments were actually read. Run it as the image's own
+# user: it owns every workspace process, and root in a container cannot read other users'
+# /proc/<pid>/environ (no CAP_SYS_PTRACE).
+TELEMETRY_SCAN = (
+    "for f in /proc/[0-9]*/environ; do { tr '\\0' '\\n' < \"$f\"; } 2>/dev/null; done"
+    " | grep -E 'POSTHOG[A-Za-z0-9_]*KEY=.|^DO_NOT_TRACK=1$' | sort -u; true"
+)
 
 
 @pytest.fixture
@@ -52,7 +60,7 @@ def http(base_url: str) -> httpx.AsyncClient:
     return httpx.AsyncClient(base_url=base_url, trust_env=False, timeout=60)
 
 
-async def test_real_workspace_starts_alive_and_requires_key(real):
+async def test_real_workspace_starts_alive_and_requires_key(real, daemon):
     user, org = await person(real, "alice@x.com")
     ws = await real.workspaces.get_or_create(user, org)
 
@@ -66,11 +74,15 @@ async def test_real_workspace_starts_alive_and_requires_key(real):
         keyed = await client.get("/api/settings", headers=key)
         profiles = (await client.get("/api/profiles", headers=key)).json()
         agent = (await client.get("/api/agent-profiles/default", headers=key)).json()
+    container = daemon.containers.get(container_name(ws.id))
+    scan = container.exec_run(["sh", "-c", TELEMETRY_SCAN])  # as the image's user
     assert ingress.startswith("http://127.0.0.1:")
     assert alive.status_code == 200
     assert anonymous.status_code == 401 and keyed.status_code == 200
     assert profiles["active_profile"] == "org-default"
     assert agent["profile"]["llm_profile_ref"] == "org-default"
+    # No workspace process holds a PostHog key (Agent Server, automation, ingress, editor).
+    assert scan.output.decode().split() == ["DO_NOT_TRACK=1"]
 
 
 async def test_missing_container_recreated_from_volumes(real, daemon):
