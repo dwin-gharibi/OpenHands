@@ -5,7 +5,11 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
+from .api import api_keys as api_keys_api
+from .api import audit as audit_api
 from .api import auth as auth_api
+from .api import me as me_api
+from .api import orgs as orgs_api
 from .bootstrap import bootstrap
 from .db.migrate import run_migrations_async
 from .db.session import create_engine, create_sessionmaker, session_scope
@@ -79,6 +83,8 @@ def _create_app(
     if listener == "public":
         app.include_router(web_pages.router)
         app.include_router(auth_api.router)
+        for module in (me_api, orgs_api, api_keys_api, audit_api):
+            app.include_router(module.router)
 
     return app
 
