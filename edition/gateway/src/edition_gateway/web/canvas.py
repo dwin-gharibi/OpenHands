@@ -1,12 +1,13 @@
 """Canvas, served by the gateway, which Canvas then uses as its "local" backend.
 
 ``serve`` handles whatever no route matched. Files of the Canvas build (``settings.canvas_dir``)
-are served as they are, to anyone: the hashed ``/assets/*`` are cached for good, everything else
-is revalidated. Any other GET is a page load:
+are served as they are, to anyone, except dotfiles: the hashed ``/assets/*`` are cached for
+good, everything else is revalidated. Any other GET (or HEAD) is a page load:
 
 - not signed in: a redirect to the sign-in page, which brings the person back;
 - no active org: a page saying so, with a sign-out link; no workspace is started;
-- the workspace not running: it is started, and the starting page polls until it runs;
+- the workspace not running: the starting page, which polls until it runs. A GET starts it
+  (not within the cool-down after a failed start: the page shows the failure and a retry);
 - otherwise ``index.html``, with the runtime flags Canvas reads injected before its first script.
 """
 
@@ -95,6 +96,8 @@ async def _respond(request: Request) -> Response:
     path = request.url.path
     if request.method not in ("GET", "HEAD") or rules.is_internal_only(path):
         raise HTTPException(404)
+    if any(segment.startswith(".") for segment in path.split("/")):
+        raise HTTPException(404)  # never a dotfile of the build, nor a page load
     if path in ("/", f"/{INDEX}"):
         return await page_load(request)
     canvas_dir = request.app.state.gateway.settings.canvas_dir
@@ -119,7 +122,8 @@ async def page_load(request: Request) -> Response:
     if identity.org is None:
         return render("no_org.html", 403)
     gateway = request.app.state.gateway
-    _, state = await gateway.proxy.own_workspace(identity)
+    # A HEAD (a link checker, a prefetch) only looks: it never starts the workspace.
+    _, state = await gateway.proxy.own_workspace(identity, start=request.method == "GET")
     if not is_running(state):
         return starting_page(state)
     return canvas_index(gateway.settings)
@@ -155,13 +159,15 @@ def canvas_index(settings: EditionSettings) -> Response:
 
 def runtime_script(settings: EditionSettings) -> str:
     """The flags Canvas reads at start: served by an edition gateway, the placeholder session
-    key, the editor's path on this origin, do-not-track; and the onboarding and consent
-    choices. Never the lock-to-cloud or auth-required flags."""
+    key, the editor's path on this origin (only with the editor enabled: without it Canvas
+    hides its editor control and never asks for it), do-not-track; and the onboarding and
+    consent choices. Never the lock-to-cloud or auth-required flags."""
     parts = [
         "window.__AGENT_CANVAS_EDITION__=true;",
         f"window.__AGENT_CANVAS_SESSION_API_KEY__={_js(rules.SESSION_PLACEHOLDER)};",
-        f"window.__AGENT_CANVAS_VSCODE_BASE_PATH__={_js(rules.VSCODE_BASE_PATH)};",
     ]
+    if settings.editor_enabled:
+        parts.append(f"window.__AGENT_CANVAS_VSCODE_BASE_PATH__={_js(rules.VSCODE_BASE_PATH)};")
     if settings.do_not_track:
         parts.append("window.__AGENT_CANVAS_DO_NOT_TRACK__=true;")
     parts.append(

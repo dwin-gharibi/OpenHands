@@ -12,7 +12,7 @@ from collections.abc import Awaitable, Callable
 from time import monotonic
 
 import httpx
-from starlette.responses import JSONResponse
+from starlette.responses import Response
 from starlette.websockets import WebSocket, WebSocketDisconnect, WebSocketState
 from websockets.asyncio.client import ClientConnection, connect
 from websockets.exceptions import ConnectionClosed
@@ -24,8 +24,11 @@ from . import rules
 log = logging.getLogger("edition.proxy")
 
 OPEN_TIMEOUT_S = 10.0
-# Above the 16 MiB uvicorn accepts from browsers; a workspace's frames may be larger.
-MAX_FRAME_BYTES = 64 * 1024 * 1024
+# The largest message relayed either way (as the Agent Server's own uvicorn accepts), and how
+# many received messages may wait unread per connection: a workspace cannot make the gateway
+# hold more than a few of them in memory. ``__main__`` sets the same for the browser side.
+MAX_FRAME_BYTES = 16 * 1024 * 1024
+MAX_QUEUE = 4
 # Close codes an endpoint may send (RFC 6455 section 7.4); others are replaced when relayed.
 _SENDABLE_CODES = frozenset(
     {1000, 1001, 1002, 1003, 1007, 1008, 1009, 1010, 1011, 1012, 1013, 1014}
@@ -59,21 +62,16 @@ async def open_upstream(
         proxy=None,
         open_timeout=OPEN_TIMEOUT_S,
         max_size=MAX_FRAME_BYTES,
+        max_queue=MAX_QUEUE,
     )
 
 
-async def deny(
-    websocket: WebSocket,
-    status_code: int,
-    detail: str,
-    headers: dict[str, str] | None = None,
-) -> None:
+async def deny(websocket: WebSocket, response: Response) -> None:
     """Refuse the handshake with an HTTP answer (a close where the server cannot send one)."""
-    response = JSONResponse({"detail": detail}, status_code=status_code, headers=headers)
     try:
         await websocket.send_denial_response(response)
     except RuntimeError:
-        await websocket.close(code=1013 if status_code == 503 else 1008)
+        await websocket.close(code=1013 if response.status_code == 503 else 1008)
 
 
 async def relay(
@@ -88,8 +86,11 @@ async def relay(
     when it is an auth frame, is sent on carrying that key. ``on_activity`` runs at most once a
     ``TOUCH_INTERVAL_S`` while frames flow."""
     activity = _Activity(on_activity)
-    to_upstream = asyncio.create_task(_client_to_upstream(client, upstream, auth_key, activity))
-    to_client = asyncio.create_task(_upstream_to_client(client, upstream, activity))
+    closing = _UpstreamClosing()
+    to_upstream = asyncio.create_task(
+        _client_to_upstream(client, upstream, auth_key, activity, closing)
+    )
+    to_client = asyncio.create_task(_upstream_to_client(client, upstream, activity, closing))
     pumps = (to_upstream, to_client)
     try:
         done, _ = await asyncio.wait(pumps, return_when=asyncio.FIRST_COMPLETED)
@@ -104,10 +105,24 @@ async def relay(
     await upstream.close()
     if client.application_state == WebSocketState.CONNECTED:
         try:
-            code = _sendable(upstream.close_code, 1011)
-            await client.close(code, upstream.close_reason or None)
+            await client.close(*closing.for_client(upstream))
         except (RuntimeError, WebSocketDisconnect):
             pass  # the client went away meanwhile
+
+
+class _UpstreamClosing:
+    """How the upstream connection ended, to close the client the same way."""
+
+    def __init__(self) -> None:
+        self.error: ConnectionClosed | None = None
+
+    def for_client(self, upstream: ClientConnection) -> tuple[int, str | None]:
+        # The workspace's own close frame; else the one the gateway sent (1009 for a message
+        # over the size limit, say), as websockets fails such a connection without waiting.
+        frame = (self.error.rcvd or self.error.sent) if self.error is not None else None
+        if frame is not None:
+            return _sendable(frame.code, 1011), frame.reason or None
+        return _sendable(upstream.close_code, 1011), upstream.close_reason or None
 
 
 class _Activity:
@@ -127,7 +142,11 @@ class _Activity:
 
 
 async def _client_to_upstream(
-    client: WebSocket, upstream: ClientConnection, auth_key: str | None, activity: _Activity
+    client: WebSocket,
+    upstream: ClientConnection,
+    auth_key: str | None,
+    activity: _Activity,
+    closing: _UpstreamClosing,
 ) -> int | None:
     """Returns the client's close code when the client closed; None when the upstream did."""
     rewrite = auth_key is not None
@@ -146,12 +165,13 @@ async def _client_to_upstream(
             elif message.get("bytes") is not None:
                 await upstream.send(message["bytes"])
             await activity.seen()
-    except ConnectionClosed:
+    except ConnectionClosed as exc:
+        closing.error = exc
         return None
 
 
 async def _upstream_to_client(
-    client: WebSocket, upstream: ClientConnection, activity: _Activity
+    client: WebSocket, upstream: ClientConnection, activity: _Activity, closing: _UpstreamClosing
 ) -> None:
     try:
         async for frame in upstream:
@@ -160,8 +180,8 @@ async def _upstream_to_client(
             else:
                 await client.send_bytes(frame)
             await activity.seen()
-    except ConnectionClosed:
-        pass
+    except ConnectionClosed as exc:
+        closing.error = exc
     except WebSocketDisconnect:
         pass  # the client is gone: its receive side reports how it closed
 

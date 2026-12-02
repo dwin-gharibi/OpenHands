@@ -57,6 +57,9 @@ class EditionSettings(BaseSettings):
     # Default: derived from the secret key.
     instance_id: str = ""
     canvas_dir: Path | None = None
+    # The browser editor (VS Code) under /vscode. Off by default: its pages run script in the
+    # gateway's origin, so the agent's workspace could act as the person there (see README).
+    editor_enabled: bool = False
 
     workspace_image: str = "ghcr.io/openhands/agent-canvas:1.47.0"
     workspace_idle_minutes: int = 60

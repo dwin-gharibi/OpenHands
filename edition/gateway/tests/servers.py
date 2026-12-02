@@ -159,6 +159,21 @@ def _with_headers(app: ASGIApp, extra: tuple[tuple[bytes, bytes], ...]) -> ASGIA
     return wrapped
 
 
+def _as_told(request: Request) -> Response:
+    """An answer built from the query: ``status``, ``type`` (Content-Type), ``body``, and any
+    number of ``header=Name: value``."""
+    params = request.query_params
+    response = Response(
+        params.get("body", ""),
+        status_code=int(params.get("status", "200")),
+        media_type=params.get("type", "application/json"),
+    )
+    for header in params.getlist("header"):
+        name, _, value = header.partition(":")
+        response.raw_headers.append((name.strip().lower().encode(), value.strip().encode()))
+    return response
+
+
 class Upstream(RealServer):
     """A recording stand-in for one of a workspace's servers."""
 
@@ -173,7 +188,8 @@ class Upstream(RealServer):
 
     async def _echo_socket(self, websocket: WebSocket) -> None:
         """Record the handshake and every frame; echo text frames as JSON naming this server.
-        The text frame ``close:<code>`` makes this side close with that code."""
+        The text frame ``close:<code>`` makes this side close with that code, and ``big:<n>``
+        makes it send a text frame of ``n`` characters."""
         seen = SeenSocket(**vars(_seen(websocket, "WEBSOCKET")))
         self.sockets.append(seen)
         subprotocols = websocket.scope.get("subprotocols") or []
@@ -189,7 +205,9 @@ class Upstream(RealServer):
                 seen.closed_with = int(frame.removeprefix("close:"))
                 await websocket.close(seen.closed_with, "closed by the upstream")
                 return
-            if isinstance(frame, str):
+            if isinstance(frame, str) and frame.startswith("big:"):
+                await websocket.send_text("x" * int(frame.removeprefix("big:")))
+            elif isinstance(frame, str):
                 await websocket.send_text(json.dumps({"server": self.name, "echo": frame}))
             else:
                 await websocket.send_bytes(frame)
@@ -205,7 +223,7 @@ class FakeIngressServer(Upstream):
 
     - ``/alive``, ``/health``, ``/ready``, ``/server_info``: JSON naming this server and the path;
     - ``/api/echo/...``: the request as received;
-    - ``/api/status/{code}``: an upstream error with that status;
+    - ``/api/respond``: an answer as the query describes it (``_as_told``);
     - ``/api/stream``: ``SSE_EVENTS`` server-sent events, ``SSE_GAP_S`` apart;
     - ``/api/conversations/{id}/workspace[/...]``: an agent-written HTML page;
     - WebSocket ``/sockets/...``: see ``Upstream._echo_socket``.
@@ -240,9 +258,8 @@ class FakeIngressServer(Upstream):
                     "body": body.decode(),
                 }
             )
-        if path.startswith("/api/status/"):
-            code = int(path.removeprefix("/api/status/"))
-            return JSONResponse({"detail": f"upstream {code}"}, status_code=code)
+        if path == "/api/respond":
+            return _as_told(request)
         if path == "/api/stream":
             return StreamingResponse(self._events(), media_type="text/event-stream")
         parts = path.split("/")
@@ -277,8 +294,9 @@ class FakeIngressServer(Upstream):
 class FakeEditorServer(Upstream):
     """A workspace's editor (:8001) on a real port, standing in for the code-server proxy.
 
-    ``/vscode/...?tkn=...`` answers 303 with the editor cookie and a stray non-editor cookie.
-    Other requests answer with what they carried; WebSockets: see ``Upstream._echo_socket``.
+    ``/vscode/...?tkn=...`` answers 303 with the editor cookie and a stray non-editor cookie;
+    ``/vscode/respond`` answers as its query describes (``_as_told``). Other requests answer
+    with what they carried; WebSockets: see ``Upstream._echo_socket``.
     """
 
     def __init__(self, name: str) -> None:
@@ -293,6 +311,8 @@ class FakeEditorServer(Upstream):
     async def _http(self, request: Request) -> Response:
         seen = _seen(request, request.method, await request.body())
         self.requests.append(seen)
+        if seen.path == "/vscode/respond":
+            return _as_told(request)
         if "tkn" in request.query_params:
             response = Response(status_code=303, headers={"Location": "/vscode/"})
             response.raw_headers += [

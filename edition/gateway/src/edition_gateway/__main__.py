@@ -4,12 +4,18 @@ import uvicorn
 
 from .app import GatewayState, create_internal_app, create_public_app
 from .db.migrate import run_migrations_async
+from .proxy.ws_proxy import MAX_FRAME_BYTES, MAX_QUEUE
 from .settings import EditionSettings, get_settings
 
-# uvicorn would otherwise take a 127.0.0.1 peer's X-Forwarded-For and -Proto as the client's
-# address and scheme. The gateway trusts no forwarding headers: the proxy rebuilds them from the
-# connection itself (a trusted-proxy setting comes with Phase 9).
-SERVER_OPTIONS = {"proxy_headers": False}
+SERVER_OPTIONS = {
+    # uvicorn would otherwise take a 127.0.0.1 peer's X-Forwarded-For and -Proto as the client's
+    # address and scheme. The gateway trusts no forwarding headers: the proxy rebuilds them from
+    # the connection itself (a trusted-proxy setting comes with Phase 9).
+    "proxy_headers": False,
+    # Browser sockets: the same message cap and queue as the proxy's upstream sockets.
+    "ws_max_size": MAX_FRAME_BYTES,
+    "ws_max_queue": MAX_QUEUE,
+}
 
 
 async def serve(settings: EditionSettings) -> None:

@@ -42,7 +42,8 @@ async def workspace_status(request: Request, db: Db) -> dict:
 
 @router.post("/workspace/start", status_code=202)
 async def workspace_start(request: Request, db: Db) -> dict:
-    """Starts the workspace in the background; poll the status for the outcome."""
+    """Starts the workspace in the background, also right after a failed start (the starting
+    page's "Try again"); poll the status for the outcome."""
     identity = await _in_org(request, db)
-    _, state = await request.app.state.gateway.proxy.own_workspace(identity)
+    _, state = await request.app.state.gateway.proxy.own_workspace(identity, retry=True)
     return {"status": "running" if is_running(state) else "starting"}

@@ -145,7 +145,7 @@ async def test_get_or_create_unique(manager, gateway, db, people):
 
 
 async def test_env_has_session_keys_webhook_dnt_no_automation_base_url(
-    manager, gateway, people, driver, settings
+    manager, gateway, people, driver, ingress, settings
 ):
     ws = await started(manager, people.bob, people.org)
 
@@ -160,14 +160,14 @@ async def test_env_has_session_keys_webhook_dnt_no_automation_base_url(
     assert json.loads(env["OH_WEBHOOKS_0_HEADERS"]) == {
         "X-Edition-Webhook-Token": keys.webhook_token(gateway.crypto, ws)
     }
-    assert (env["DO_NOT_TRACK"], env["VITE_DO_NOT_TRACK"], env["OH_ENABLE_VSCODE"]) == (
-        "1",
-        "1",
-        "true",
-    )
+    assert (env["DO_NOT_TRACK"], env["VITE_DO_NOT_TRACK"]) == ("1", "1")
     # Blank, so the image's entrypoint exports no PostHog key to any workspace process.
     assert env["VITE_POSTHOG_API_KEY"] == ""
     assert "AUTOMATION_BASE_URL" not in env
+    # The browser editor runs only where the gateway serves it (off by default).
+    assert env["OH_ENABLE_VSCODE"] == "false"
+    with_editor = make_manager(gateway, settings, driver, ingress, editor_enabled=True)
+    assert with_editor.environment(ws)["OH_ENABLE_VSCODE"] == "true"
 
 
 async def test_llm_key_stable_across_restarts_rotated_on_reset(

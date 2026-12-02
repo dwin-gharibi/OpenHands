@@ -3,7 +3,6 @@ client for every workspace upstream and the workspace starts it triggered."""
 
 import asyncio
 import logging
-from http.cookiejar import Cookie, CookieJar
 from urllib.parse import quote
 
 import httpx
@@ -12,7 +11,9 @@ from starlette.requests import Request
 from starlette.responses import Response, StreamingResponse
 
 from ..db.models import Workspace
+from ..identity import clock
 from ..rbac.identity import RequestIdentity
+from ..workspaces.http_client import KeepNoCookies
 from ..workspaces.manager import WorkspaceError, WorkspaceManager, WorkspaceState
 from . import rules
 from .rules import Upstream
@@ -20,6 +21,9 @@ from .rules import Upstream
 log = logging.getLogger("edition.proxy")
 
 CONNECT_TIMEOUT_S = 10.0
+# After a failed start, traffic does not start the workspace again for this long; the person's
+# explicit "Try again" (POST /workspace/start) still does at once.
+START_RETRY_COOL_DOWN_S = 60.0
 
 
 class UpstreamUnavailable(Exception):
@@ -30,25 +34,14 @@ class UpstreamFailed(Exception):
     """The workspace was reached but did not answer the request."""
 
 
-class KeepNoCookies(CookieJar):
-    """A cookie jar that keeps nothing. The proxy only relays cookies between a browser and its
-    workspace: a kept cookie would go out with later requests, other people's included, and in
-    host mode every workspace is on 127.0.0.1, where cookies ignore the port."""
-
-    def set_cookie(self, cookie: Cookie) -> None:
-        pass
-
-    def extract_cookies(self, response: object, request: object) -> None:
-        pass
-
-
 class WorkspaceProxy:
     """The proxy's shared state.
 
     ``client`` reaches every workspace upstream: never through an HTTP proxy from the
     environment, following no redirects, keeping no cookies, and with no read timeout, so event
     streams can stay open. ``own_workspace`` is the only way the proxy finds a workspace, and it
-    starts the workspace in the background when it is not running.
+    starts the workspace in the background when it is not running (but not again right after a
+    failed start).
     """
 
     def __init__(
@@ -74,15 +67,18 @@ class WorkspaceProxy:
         return self._client
 
     async def own_workspace(
-        self, identity: RequestIdentity
+        self, identity: RequestIdentity, *, start: bool = True, retry: bool = False
     ) -> tuple[Workspace, WorkspaceState | None]:
         """The caller's own workspace in their org, created when missing, and its state. It is
         always ``(identity.user, identity.org)``: nothing in a request can pick another one.
-        When it is not running, a start is triggered in the background."""
+
+        When it is not running and ``start``, a start is triggered in the background, except
+        within ``START_RETRY_COOL_DOWN_S`` of a failed start; ``retry`` (the person asked)
+        starts it all the same."""
         assert identity.org is not None
         ws = await self.manager.get_or_create(identity.user, identity.org)
         state = await self.manager.status(ws.id)
-        if not is_running(state):
+        if start and not is_running(state) and (retry or not cool_down_left(state)):
             self.trigger_start(ws.id)
         return ws, state
 
@@ -161,6 +157,14 @@ class WorkspaceProxy:
 
 def is_running(state: WorkspaceState | None) -> bool:
     return state is not None and state.status == "running"
+
+
+def cool_down_left(state: WorkspaceState | None) -> float:
+    """Seconds before traffic may start a workspace whose start failed (0: it may now)."""
+    if state is None or state.status != "error" or state.since is None:
+        return 0.0
+    elapsed = (clock.utcnow() - state.since).total_seconds()
+    return max(0.0, START_RETRY_COOL_DOWN_S - elapsed)
 
 
 def _raw_target(request: Request, upstream: Upstream) -> bytes:

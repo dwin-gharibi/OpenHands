@@ -97,10 +97,24 @@ def canvas_dir(tmp_path) -> Path:
 
 
 @pytest.fixture
-def settings(settings, origin, canvas_dir):
+def editor_enabled() -> bool:
+    """The browser editor is off, as by default, unless a test turns it on (``EDITOR_ON``)."""
+    return False
+
+
+EDITOR_ON = pytest.mark.parametrize("editor_enabled", [True])
+
+
+@pytest.fixture
+def settings(settings, origin, canvas_dir, editor_enabled):
     """The public URL is the gateway's real port, so the browser's Origin is an allowed one."""
     return settings.model_copy(
-        update={"public_url": origin, "allowed_origins": [origin], "canvas_dir": canvas_dir}
+        update={
+            "public_url": origin,
+            "allowed_origins": [origin],
+            "canvas_dir": canvas_dir,
+            "editor_enabled": editor_enabled,
+        }
     )
 
 
@@ -210,9 +224,15 @@ async def workspaces_of(gateway: GatewayState, user: User) -> list[Workspace]:
 
 
 def ws_connect(server, path: str, person: Person | None, origin: str | None, **headers: str):
+    """A browser-like socket client: no frame size limit of its own."""
     extra = {**(person.cookie if person else {}), **headers}
     return connect(
-        server.ws_url + path, additional_headers=extra, origin=origin, proxy=None, open_timeout=5
+        server.ws_url + path,
+        additional_headers=extra,
+        origin=origin,
+        proxy=None,
+        open_timeout=5,
+        max_size=None,
     )
 
 
@@ -333,6 +353,7 @@ async def test_sse_streams_incrementally(http, gateway, people):
     assert arrivals[-1][0] - arrivals[0][0] >= (SSE_EVENTS - 1) * SSE_GAP_S * 0.8
 
 
+@EDITOR_ON
 async def test_proxy_cookie_write_requires_csrf(
     http, db, gateway, people, origin, ingress_a, editor
 ):
@@ -378,6 +399,16 @@ async def test_ingress_set_cookie_dropped(http, gateway, people, ingress_a):
     assert [seen.header("cookie") for seen in proxied] == [None] * 5
 
 
+async def test_workspace_manager_keeps_no_cookies(gateway, people, ingress_a, ingress_b):
+    # Every answer from Alice's workspace sets cookies; all workspaces share 127.0.0.1 here.
+    await running(gateway, people.alice, people.org)
+    await running(gateway, people.bob, people.org)
+
+    started_bob = ingress_b.requests
+    assert started_bob  # readiness and LLM setup calls
+    assert [seen.header("cookie") for seen in started_bob] == [None] * len(started_bob)
+
+
 async def test_workspace_session_route_answered_locally(http, gateway, people, origin, ingress_a):
     await running(gateway, people.alice, people.org)
 
@@ -414,6 +445,43 @@ async def test_workspace_files_sandboxed(http, gateway, people, origin, ingress_
     assert stolen.status_code == 403
 
 
+async def test_every_ingress_answer_sandboxed(http, gateway, people):
+    await running(gateway, people.alice, people.org)
+    page = [
+        ("type", "text/html"),
+        ("body", "<script>fetch('/api/edition/v1/api-keys', {method: 'POST'})</script>"),
+        ("header", "Content-Security-Policy: default-src 'self'"),
+    ]
+
+    html = await http.get("/api/respond", params=page, headers=people.alice.cookie)
+    info = await http.get("/server_info", headers=people.alice.cookie)
+
+    # Opened as a page, no answer from the workspace may run script as the person. Outside the
+    # workspace files, the workspace's own policy is kept alongside the sandbox.
+    assert html.headers.get_list("content-security-policy") == ["default-src 'self'", "sandbox"]
+    assert info.headers.get_list("content-security-policy") == ["sandbox"]
+    for answer in (html, info):
+        assert answer.headers["x-content-type-options"] == "nosniff"
+        assert answer.headers["cross-origin-resource-policy"] == "same-origin"
+
+
+async def test_extension_bundles_never_fetched_from_workspace(http, gateway, people, ingress_a):
+    await running(gateway, people.alice, people.org)
+    installed = "/api/canvas-extensions/installed"
+
+    bundles = [
+        await http.get(f"{installed}/{name}/{bundle}", headers=people.alice.cookie)
+        for name, bundle in (("demo", "bundle"), ("demo", "bundl%65"), ("d%65mo", "bundle"))
+    ]
+    listing = await http.get(installed, headers=people.alice.cookie)
+
+    # Canvas would import the agent-writable bundle as a script in this origin.
+    assert [r.status_code for r in bundles] == [403, 403, 403]
+    assert {r.headers["content-type"] for r in bundles} == {"application/json"}
+    assert [r.path for r in ingress_a.requests if "canvas-extensions" in r.path] == [installed]
+    assert listing.status_code == 404  # still the workspace's answer (the fake has none)
+
+
 async def test_expired_session_api_401_json(http, server, gateway, driver, people, origin):
     async with gateway.db() as db:
         await db.execute(
@@ -437,7 +505,16 @@ async def test_expired_session_api_401_json(http, server, gateway, driver, peopl
 async def test_upstream_401_relayed_without_login_marker(http, gateway, people):
     await running(gateway, people.alice, people.org)
 
-    r = await http.get("/api/status/401", headers=people.alice.cookie)
+    # The workspace even tries to mark its own 401 as the gateway's.
+    r = await http.get(
+        "/api/respond",
+        params=[
+            ("status", "401"),
+            ("body", '{"detail": "upstream 401"}'),
+            ("header", "X-Edition-Auth: login"),
+        ],
+        headers=people.alice.cookie,
+    )
 
     assert r.status_code == 401
     assert r.json() == {"detail": "upstream 401"}
@@ -535,6 +612,23 @@ async def test_ws_closes_both_ends_together(server, gateway, people, origin, ing
     assert ingress_a.sockets[-1].closed_with == 1000
 
 
+async def test_ws_frames_capped_at_16_mib(server, gateway, people, origin, ingress_a):
+    await running(gateway, people.alice, people.org)
+    too_big = 16 * 1024 * 1024 + 1
+
+    async with ws_connect(server, "/sockets/events/x", people.alice, origin) as from_upstream:
+        await from_upstream.send(f"big:{too_big}")
+        with pytest.raises(ConnectionClosed):
+            await from_upstream.recv()
+    async with ws_connect(server, "/sockets/events/y", people.alice, origin) as to_upstream:
+        await to_upstream.send("x" * too_big)
+        with pytest.raises(ConnectionClosed):
+            await to_upstream.recv()
+
+    assert (from_upstream.close_code, to_upstream.close_code) == (1009, 1009)  # message too big
+    assert ingress_a.sockets[-1].frames == []
+
+
 async def test_ws_routes_only_to_callers_workspace(
     http, server, gateway, people, origin, ingress_a, ingress_b
 ):
@@ -580,8 +674,9 @@ async def test_ws_cookie_without_allowed_origin_rejected(server, db, gateway, pe
         assert json.loads(await sock.recv())["server"] == "ingress-a"
 
 
+@EDITOR_ON
 async def test_vscode_http_and_ws_cookie_passthrough_only_editor_cookies(
-    http, server, gateway, people, origin, editor
+    http, server, gateway, driver, people, origin, editor
 ):
     await running(gateway, people.alice, people.org)
     host = origin.removeprefix("http://")
@@ -604,6 +699,8 @@ async def test_vscode_http_and_ws_cookie_passthrough_only_editor_cookies(
     assert exchange.headers.get_list("set-cookie") == [
         f"{EDITOR_COOKIE}=digest; Path=/vscode; HttpOnly"
     ]
+    # The token URL must not leak through Referer from the editor's pages.
+    assert exchange.headers["referrer-policy"] == page.headers["referrer-policy"] == "no-referrer"
     token_exchange = editor.requests[0]
     assert token_exchange.header("cookie") is None
     assert token_exchange.header("x-session-api-key") is None
@@ -621,6 +718,51 @@ async def test_vscode_http_and_ws_cookie_passthrough_only_editor_cookies(
     assert socket.headers_named("x-forwarded-host") == [host]
     assert socket.frames == [auth_like]  # the editor's frames are never rewritten
     assert echoed == {"server": "editor", "echo": auth_like}
+    # With the editor on, workspaces run it and Canvas is told where it is.
+    assert driver.envs[-1]["OH_ENABLE_VSCODE"] == "true"
+    index = await http.get("/", headers=people.alice.cookie)
+    assert 'window.__AGENT_CANVAS_VSCODE_BASE_PATH__="/vscode";' in index.text
+
+
+async def test_editor_off_by_default(http, server, gateway, driver, people, origin, editor):
+    await running(gateway, people.alice, people.org)
+
+    page = await http.get("/vscode/?tkn=key", headers=people.alice.cookie)
+    socket = await handshake_refusal(server, "/vscode/remote", people.alice, origin)
+    index = await http.get("/", headers=people.alice.cookie)
+
+    assert (page.status_code, socket.status_code) == (404, 404)
+    assert editor.requests == [] and editor.sockets == []
+    assert driver.envs[-1]["OH_ENABLE_VSCODE"] == "false"
+    # Canvas hides its editor control when this origin names no editor path.
+    assert index.status_code == 200
+    assert "__AGENT_CANVAS_VSCODE_BASE_PATH__" not in index.text
+
+
+@EDITOR_ON
+async def test_service_workers_confined_to_the_editor(http, gateway, people, ingress_a, editor):
+    await running(gateway, people.alice, people.org)
+    cookie = people.alice.cookie
+    as_worker = {**cookie, "Service-Worker": "script"}
+
+    def widening(scope: str) -> dict:
+        return {"params": {"header": f"Service-Worker-Allowed: {scope}"}, "headers": cookie}
+
+    worker_from_api = await http.get("/api/sw.js", headers=as_worker)
+    worker_from_editor = await http.get("/vscode/respond", headers=as_worker)
+    from_api = await http.get("/api/respond", **widening("/"))
+    from_editor = await http.get("/vscode/respond", **widening("/"))
+    escaping = await http.get("/vscode/respond", **widening("/vscode/%2e%2e/"))
+    within = await http.get("/vscode/respond", **widening("/vscode/stable/"))
+
+    # A worker script from the workspace's API could control every page here, /login included.
+    assert worker_from_api.status_code == 403
+    assert ingress_a.seen("/api/sw.js") == []
+    assert worker_from_editor.status_code == 200
+    for answer in (from_api, from_editor, escaping):
+        assert answer.status_code == 200
+        assert "service-worker-allowed" not in answer.headers
+    assert within.headers["service-worker-allowed"] == "/vscode/stable/"
 
 
 # --- readiness and Canvas --------------------------------------------------------------------
@@ -678,13 +820,28 @@ async def test_canvas_index_injection_and_no_lock_to_cloud(http, gateway, people
     # Added before Canvas's first script, so the flags exist before any of its code runs.
     assert injected.start() == CANVAS_INDEX.index("<script")
     assert html.replace(injected.group(0), "", 1) == CANVAS_INDEX
+    script = injected.group(1)
+    assert "window.__AGENT_CANVAS_EDITION__=true;" in script
+    assert f'window.__AGENT_CANVAS_SESSION_API_KEY__="{PLACEHOLDER}";' in script
+    assert "window.__AGENT_CANVAS_DO_NOT_TRACK__=true;" in script
     assert "__AGENT_CANVAS_LOCK_TO_CLOUD__" not in html
     assert "__AGENT_CANVAS_AUTH_REQUIRED__" not in html
-    fresh = run_in_page(injected.group(1), {})
+
+
+async def test_injected_script_seeds_onboarding_and_consent_only_where_absent(
+    http, gateway, people
+):
+    await running(gateway, people.alice, people.org)
+    html = (await http.get("/", headers=people.alice.cookie)).text
+    script = re.search(r"<script>(.*?)</script>", html, re.S).group(1)
+
+    fresh = run_in_page(script, {})
+    chosen = {"openhands-telemetry-consent": "granted", "openhands-onboarded": "0"}
+    kept = run_in_page(script, chosen)
+
     assert fresh["globals"] == {
         "__AGENT_CANVAS_EDITION__": True,
         "__AGENT_CANVAS_SESSION_API_KEY__": PLACEHOLDER,
-        "__AGENT_CANVAS_VSCODE_BASE_PATH__": "/vscode",
         "__AGENT_CANVAS_DO_NOT_TRACK__": True,
     }
     # The onboarding and consent choices, as tests/e2e/mock-llm/utils/mock-llm-helpers.ts sets them
@@ -694,8 +851,7 @@ async def test_canvas_index_injection_and_no_lock_to_cloud(http, gateway, people
         "openhands-telemetry-first-use": "true",
         "openhands-onboarded": "1",
     }
-    chosen = {"openhands-telemetry-consent": "granted", "openhands-onboarded": "0"}
-    assert run_in_page(injected.group(1), chosen)["storage"] == {**fresh["storage"], **chosen}
+    assert kept["storage"] == {**fresh["storage"], **chosen}
 
 
 async def test_assets_cached_immutable_everything_else_not(http, canvas_dir):
@@ -708,6 +864,19 @@ async def test_assets_cached_immutable_everything_else_not(http, canvas_dir):
     assert asset.headers["cache-control"] == "public, max-age=31536000, immutable"
     assert (icon.status_code, icon.headers["cache-control"]) == (200, "no-cache")
     assert missing.status_code == 404
+
+
+async def test_dotfiles_never_served(http, canvas_dir, people):
+    (canvas_dir / ".env").write_text("SECRET=1")
+    (canvas_dir / "assets" / ".cache").mkdir()
+    (canvas_dir / "assets" / ".cache" / "chunk.js").write_text("secret()")
+
+    answers = [
+        await http.get(path, headers=people.alice.cookie)
+        for path in ("/.env", "/assets/.cache/chunk.js", "/%2eenv")
+    ]
+
+    assert [r.status_code for r in answers] == [404, 404, 404]
 
 
 async def test_api_503_while_starting(http, server, gateway, driver, people, origin, ingress_a):
@@ -731,19 +900,52 @@ async def test_api_503_while_starting(http, server, gateway, driver, people, ori
     assert (await http.get("/api/echo/search", headers=people.alice.cookie)).status_code == 200
 
 
-async def test_start_failure_maps_to_readiness_responses(http, driver, people):
+async def test_failed_start_waits_for_retry_or_cool_down(
+    http, server, gateway, driver, people, origin
+):
     driver.fail_start = RuntimeError("docker said s3cr3t")
 
-    api = await http.get("/api/echo/x", headers=people.alice.cookie)
-
-    assert api.status_code == 503
-    assert api.headers["retry-after"] == "3"
+    first = await http.get("/api/echo/x", headers=people.alice.cookie)
     status = await status_until(http, people.alice, "error")
-    assert status == {"status": "error", "error": START_FAILED}
+    api = await http.get("/api/echo/x", headers=people.alice.cookie)
     page = await http.get("/", headers=people.alice.cookie)
-    assert page.status_code == 200
-    assert START_FAILED in page.text
-    assert "s3cr3t" not in page.text
+    socket = await handshake_refusal(server, "/sockets/events/x", people.alice, origin)
+
+    assert (first.status_code, first.headers["retry-after"]) == (503, "3")
+    assert status == {"status": "error", "error": START_FAILED}
+    # Right after a failure nothing restarts it by itself: the answers report the failure.
+    assert (api.status_code, api.json()) == (503, {"detail": START_FAILED, "status": "error"})
+    assert 0 < int(api.headers["retry-after"]) <= 60
+    assert (page.status_code, socket.status_code) == (200, 503)
+    assert START_FAILED in page.text and "s3cr3t" not in page.text
+    assert len(driver.start_calls) == 1
+
+    # The starting page's "Try again" starts it at once...
+    retry = await http.post(
+        f"{V1}/workspace/start",
+        headers={**people.alice.cookie, "Origin": origin, "X-Requested-With": "openhands-edition"},
+    )
+    assert retry.status_code == 202
+    await until(lambda: len(driver.start_calls) == 2)
+    await status_until(http, people.alice, "error")
+    # ...and so does traffic once the cool-down is over.
+    async with gateway.db() as db:
+        await db.execute(
+            update(Workspace)
+            .where(Workspace.user_id == people.alice.user.id)
+            .values(status_changed_at=clock.utcnow() - timedelta(minutes=10))
+        )
+    later = await http.get("/api/echo/x", headers=people.alice.cookie)
+    assert later.json() == {"detail": "Workspace is starting"}
+    await until(lambda: len(driver.start_calls) == 3)
+
+
+async def test_head_page_load_never_starts(http, driver, people):
+    head = await http.head("/conversations/abc", headers=people.alice.cookie)
+    await asyncio.sleep(0.2)  # long enough for a triggered start to reach the driver
+
+    assert head.status_code == 200
+    assert driver.start_calls == []
 
 
 async def test_workspace_status_reads_without_starting_and_start_returns_202(
@@ -833,3 +1035,24 @@ async def test_internal_webhook_bad_token_401(internal_client, gateway, people):
 
     assert {r.status_code for r in answers} == {401}
     assert await conversations(gateway) == set()
+
+
+async def test_internal_webhook_body_capped(internal_client, gateway, people):
+    ws = await gateway.workspaces.get_or_create(people.alice.user, people.org)
+    token = {"X-Edition-Webhook-Token": keys.webhook_token(gateway.crypto, ws)}
+    huge = {"id": str(uuid.uuid4()), "title": "x" * (1024 * 1024)}
+
+    declared = await internal_client.post(webhook(ws, "conversations"), headers=token, json=huge)
+    streamed = await internal_client.post(
+        webhook(ws, "conversations"),
+        headers=token,
+        content=_chunks(json.dumps(huge).encode()),  # no Content-Length to go by
+    )
+
+    assert (declared.status_code, streamed.status_code) == (413, 413)
+    assert await conversations(gateway) == set()
+
+
+async def _chunks(data: bytes, size: int = 64 * 1024):
+    for start in range(0, len(data), size):
+        yield data[start : start + size]

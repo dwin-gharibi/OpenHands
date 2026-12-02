@@ -2,16 +2,21 @@
 
 ``/api/*`` (except ``/api/edition/*``, which the gateway answers), ``/sockets/*``,
 ``/server_info``, ``/alive``, ``/health`` and ``/ready`` go to the workspace's ingress;
-``/vscode`` and ``/vscode/*`` to its editor. Over HTTP and WebSocket alike, a request:
+``/vscode`` and ``/vscode/*`` to its editor, when the editor is enabled (404 otherwise). Over
+HTTP and WebSocket alike, a request:
 
 1. needs a valid session or API key (401, marked as a sign-in request);
 2. when cookie-authenticated, must pass the cross-site checks for writes and handshakes (403);
 3. needs an active org (403); nothing is started without one;
 4. reaches the caller's own workspace in that org and no other. While it is not running, the
-   answer is 503 with ``Retry-After`` and a start is triggered.
+   answer is 503 with ``Retry-After`` and a start is triggered; right after a failed start, the
+   answer reports the failure and nothing starts until the cool-down ends or the person retries.
+
+Extension bundles and service worker scripts are never fetched from a workspace (403).
 """
 
 import logging
+import math
 
 from fastapi import APIRouter, HTTPException, Request, WebSocket
 from fastapi.responses import JSONResponse, Response
@@ -23,8 +28,9 @@ from ..rbac.csrf import CSRF_BLOCKED, check_ws_origin, enforce_csrf_form, enforc
 from ..rbac.deps import NOT_AUTHENTICATED
 from ..rbac.identity import RequestIdentity, resolve_identity
 from ..workspaces.keys import session_key
+from ..workspaces.manager import START_FAILED, WorkspaceState
 from . import rules, ws_proxy
-from .http_proxy import UpstreamFailed, UpstreamUnavailable, is_running
+from .http_proxy import UpstreamFailed, UpstreamUnavailable, cool_down_left, is_running
 from .rules import Upstream
 
 log = logging.getLogger("edition.proxy")
@@ -40,6 +46,7 @@ INGRESS_PATHS = (
 )
 EDITOR_PATHS = ("/vscode", "/vscode/{path:path}")
 NOT_ANSWERED = "The workspace did not answer"
+NOT_FOUND = "Not Found"
 
 router = APIRouter(include_in_schema=False)
 
@@ -53,12 +60,25 @@ async def caller(conn: HTTPConnection) -> RequestIdentity | None:
         return await resolve_identity(conn, db, gateway.settings)
 
 
-def workspace_starting() -> JSONResponse:
-    return JSONResponse(
-        {"detail": rules.WORKSPACE_STARTING},
-        status_code=503,
-        headers={"Retry-After": str(rules.RETRY_AFTER_S)},
-    )
+def answer(status_code: int, detail: str, headers: dict[str, str] | None = None) -> JSONResponse:
+    return JSONResponse({"detail": detail}, status_code=status_code, headers=headers)
+
+
+def not_ready(state: WorkspaceState | None) -> JSONResponse:
+    """503 while the workspace is not running: starting, or, right after a failed start, the
+    failure and how long until traffic may start it again."""
+    wait = cool_down_left(state)
+    if wait and state is not None:
+        return JSONResponse(
+            {"detail": state.error or START_FAILED, "status": "error"},
+            status_code=503,
+            headers={"Retry-After": str(math.ceil(wait))},
+        )
+    return answer(503, rules.WORKSPACE_STARTING, {"Retry-After": str(rules.RETRY_AFTER_S)})
+
+
+def editor_enabled(conn: HTTPConnection) -> bool:
+    return conn.app.state.gateway.settings.editor_enabled
 
 
 async def ingress_http(request: Request) -> Response:
@@ -66,6 +86,8 @@ async def ingress_http(request: Request) -> Response:
 
 
 async def editor_http(request: Request) -> Response:
+    if not editor_enabled(request):
+        raise HTTPException(404)
     return await proxy_http(request, Upstream.EDITOR)
 
 
@@ -75,6 +97,9 @@ async def proxy_http(request: Request, upstream: Upstream) -> Response:
         raise HTTPException(404)  # the gateway's own API: never forwarded, whatever the method
     if rules.has_dot_segment(path):
         raise HTTPException(400, "Invalid path")
+    refused = rules.refusal(request, upstream)
+    if refused is not None:
+        return answer(403, refused)
     identity = await caller(request)
     if identity is None:
         raise HTTPException(401, NOT_AUTHENTICATED)
@@ -95,7 +120,7 @@ async def proxy_http(request: Request, upstream: Upstream) -> Response:
     gateway = request.app.state.gateway
     ws, state = await gateway.proxy.own_workspace(identity)
     if not is_running(state):
-        return workspace_starting()
+        return not_ready(state)
     try:
         base_url = await _upstream_base(gateway, ws, upstream)
         await gateway.workspaces.touch(ws.id)
@@ -105,10 +130,10 @@ async def proxy_http(request: Request, upstream: Upstream) -> Response:
     except UpstreamUnavailable:
         # Its container stopped or died: a start recovers it (ensure_running notices).
         gateway.proxy.trigger_start(ws.id)
-        return workspace_starting()
+        return not_ready(None)
     except UpstreamFailed as exc:
         log.warning("Workspace %s did not answer: %s", ws.id, exc)
-        return JSONResponse({"detail": NOT_ANSWERED}, status_code=502)
+        return answer(502, NOT_ANSWERED)
 
 
 async def ingress_socket(websocket: WebSocket) -> None:
@@ -116,33 +141,35 @@ async def ingress_socket(websocket: WebSocket) -> None:
 
 
 async def editor_socket(websocket: WebSocket) -> None:
+    if not editor_enabled(websocket):
+        await ws_proxy.deny(websocket, answer(404, NOT_FOUND))
+        return
     await proxy_socket(websocket, Upstream.EDITOR)
 
 
 async def proxy_socket(websocket: WebSocket, upstream: Upstream) -> None:
     if rules.has_dot_segment(websocket.url.path):
-        await ws_proxy.deny(websocket, 400, "Invalid path")
+        await ws_proxy.deny(websocket, answer(400, "Invalid path"))
         return
     try:
         identity = await caller(websocket)
     except HTTPException as exc:
-        await ws_proxy.deny(websocket, exc.status_code, exc.detail)
+        await ws_proxy.deny(websocket, answer(exc.status_code, exc.detail))
         return
     if identity is None:
-        await ws_proxy.deny(
-            websocket, 401, NOT_AUTHENTICATED, {rules.LOGIN_HEADER: rules.LOGIN_VALUE}
-        )
+        login = {rules.LOGIN_HEADER: rules.LOGIN_VALUE}
+        await ws_proxy.deny(websocket, answer(401, NOT_AUTHENTICATED, login))
         return
     if identity.auth == "session" and not check_ws_origin(websocket):
-        await ws_proxy.deny(websocket, 403, CSRF_BLOCKED)
+        await ws_proxy.deny(websocket, answer(403, CSRF_BLOCKED))
         return
     if identity.org is None:
-        await ws_proxy.deny(websocket, 403, rules.NO_ACTIVE_ORG)
+        await ws_proxy.deny(websocket, answer(403, rules.NO_ACTIVE_ORG))
         return
     gateway = websocket.app.state.gateway
     ws, state = await gateway.proxy.own_workspace(identity)
     if not is_running(state):
-        await _deny_starting(websocket)
+        await ws_proxy.deny(websocket, not_ready(state))
         return
     key = session_key(gateway.crypto, ws) if upstream is Upstream.INGRESS else None
     try:
@@ -155,15 +182,15 @@ async def proxy_socket(websocket: WebSocket, upstream: Upstream) -> None:
     except InvalidStatus as exc:
         # The workspace refused the handshake (the editor without its cookie, say): pass on
         # its status, unmarked, as for a relayed HTTP answer.
-        await ws_proxy.deny(websocket, exc.response.status_code, "The workspace refused")
+        await ws_proxy.deny(websocket, answer(exc.response.status_code, "The workspace refused"))
         return
     except (UpstreamUnavailable, OSError, TimeoutError):
         gateway.proxy.trigger_start(ws.id)
-        await _deny_starting(websocket)
+        await ws_proxy.deny(websocket, not_ready(None))
         return
     except InvalidHandshake as exc:
         log.warning("Workspace %s did not answer a socket: %s", ws.id, type(exc).__name__)
-        await ws_proxy.deny(websocket, 502, NOT_ANSWERED)
+        await ws_proxy.deny(websocket, answer(502, NOT_ANSWERED))
         return
     async with connection:
         await websocket.accept(subprotocol=connection.subprotocol)
@@ -174,12 +201,6 @@ async def proxy_socket(websocket: WebSocket, upstream: Upstream) -> None:
             auth_key=key,
             on_activity=lambda: gateway.workspaces.touch(ws.id),
         )
-
-
-async def _deny_starting(websocket: WebSocket) -> None:
-    await ws_proxy.deny(
-        websocket, 503, rules.WORKSPACE_STARTING, {"Retry-After": str(rules.RETRY_AFTER_S)}
-    )
 
 
 async def _upstream_base(gateway, ws: Workspace, upstream: Upstream) -> str:

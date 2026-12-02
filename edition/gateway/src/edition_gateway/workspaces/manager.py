@@ -27,7 +27,7 @@ import json
 import logging
 from collections.abc import Callable, Iterable
 from contextlib import AbstractAsyncContextManager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from time import monotonic
 from typing import Any, Literal, NoReturn
@@ -45,6 +45,7 @@ from ..security.crypto import Crypto
 from ..settings import EditionSettings
 from . import llm_setup
 from .driver import WorkspaceDriver
+from .http_client import KeepNoCookies
 from .keys import issue_workspace_secrets, llm_key, session_key, webhook_token
 
 log = logging.getLogger("edition.workspaces")
@@ -102,6 +103,8 @@ class _Superseded(Exception):
 class WorkspaceState:
     status: str
     error: str | None
+    # When the workspace entered this status (UTC); for a failed start, when it failed.
+    since: datetime | None = field(default=None, compare=False)
 
 
 def can_use(user: User, org: Org, member: OrgMember | None) -> bool:
@@ -157,10 +160,14 @@ class WorkspaceManager:
 
     @property
     def http(self) -> httpx.AsyncClient:
-        """Client for workspace ingress calls: never through an HTTP proxy, no redirects."""
+        """Client for workspace ingress calls: never through an HTTP proxy, no redirects, no
+        cookies kept from one workspace for the next."""
         if self._http is None or self._http.is_closed:
             self._http = httpx.AsyncClient(
-                transport=self._transport, timeout=HTTP_TIMEOUT_S, trust_env=False
+                transport=self._transport,
+                timeout=HTTP_TIMEOUT_S,
+                trust_env=False,
+                cookies=KeepNoCookies(),
             )
         return self._http
 
@@ -214,7 +221,8 @@ class WorkspaceManager:
             "DO_NOT_TRACK": "1",
             "VITE_DO_NOT_TRACK": "1",
             "VITE_POSTHOG_API_KEY": "",
-            "OH_ENABLE_VSCODE": "true",
+            # The editor runs only where the gateway serves it (``settings.editor_enabled``).
+            "OH_ENABLE_VSCODE": "true" if self.settings.editor_enabled else "false",
         }
 
     # --- records --------------------------------------------------------------------------
@@ -260,9 +268,10 @@ class WorkspaceManager:
         ws = await self.get(ws_id)
         if ws is None:
             return None
+        since = as_utc(ws.status_changed_at)
         if ws.status == "starting" and self._stale(ws):
-            return WorkspaceState("error", START_TIMED_OUT)
-        return WorkspaceState(ws.status, ws.error)
+            return WorkspaceState("error", START_TIMED_OUT, since)
+        return WorkspaceState(ws.status, ws.error, since)
 
     async def running_workspaces(self) -> list[Workspace]:
         async with self._db() as db:
