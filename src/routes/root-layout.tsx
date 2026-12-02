@@ -38,6 +38,8 @@ import { isOnboardingPreviewActive } from "#/components/features/onboarding/onbo
 import { CanvasExtensionsRuntimeProvider } from "#/components/features/canvas-extensions/canvas-extensions-runtime";
 import { isMacDesktopShell } from "#/utils/desktop-shell";
 import { useDesktopFullScreen } from "#/hooks/use-desktop-full-screen";
+import { useEditionCapabilities } from "#/hooks/query/use-edition-capabilities";
+import { EditionUnauthorizedRedirect } from "#/components/features/edition/edition-unauthorized-redirect";
 import { cn } from "#/utils/utils";
 
 const EnvironmentSwitchOverlay = React.lazy(
@@ -158,6 +160,12 @@ function DocumentTitle() {
   return <title>{appTitle}</title>;
 }
 
+/** On an edition gateway, a session that ends sends the browser to sign in. */
+function EditionSessionRedirect() {
+  const { data: edition } = useEditionCapabilities();
+  return edition ? <EditionUnauthorizedRedirect /> : null;
+}
+
 function MainAppContent() {
   const location = useLocation();
   const { data: settings } = useSettings();
@@ -207,6 +215,7 @@ function MainAppContent() {
             )}
           >
             <DocumentTitle />
+            <EditionSessionRedirect />
             <TitleBarDragRegion />
             <Sidebar />
 

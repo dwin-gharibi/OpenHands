@@ -1,5 +1,8 @@
 import { useConfig } from "#/hooks/query/use-config";
+import { useEditionCapabilities } from "#/hooks/query/use-edition-capabilities";
+import { useEditionMe } from "#/hooks/query/use-edition-me";
 import {
+  EDITION_NAV_ITEMS,
   LOCKED_CLOUD_SETTINGS_NAV_PATH,
   OSS_NAV_ITEMS,
   SettingsNavItem,
@@ -22,15 +25,31 @@ const PROFILE_OWNED_SETTINGS_PATHS = new Set(["/settings/condenser"]);
 // Experimental features live on a local agent server; Cloud has none yet.
 const LOCAL_ONLY_SETTINGS_PATHS = new Set(["/settings/experimental"]);
 
+/**
+ * The edition gateway's pages the signed-in person may open; none when no
+ * gateway serves Canvas.
+ */
+function useEditionNavItems(): SettingsNavItem[] {
+  const { data: edition } = useEditionCapabilities();
+  const { data: me } = useEditionMe();
+  if (!edition) return [];
+
+  const permissions = me?.active_org?.permissions ?? [];
+  return EDITION_NAV_ITEMS.filter(
+    (item) => !item.permission || permissions.includes(item.permission),
+  );
+}
+
 export function useSettingsNavItems(): SettingsNavRenderedItem[] {
   const { data: config } = useConfig();
   const { backend } = useActiveBackend();
+  const editionItems = useEditionNavItems();
   const featureFlags = config?.feature_flags;
   // Locked-to-Cloud (SaaS / self-hosted OHE) lists only the Application page;
   // the OHE settings shell behind "All Cloud Settings" owns the rest (OHE-3168).
   const isLockedToCloud = getLockedCloudHost() !== null;
 
-  return OSS_NAV_ITEMS.filter(
+  const ossItems: SettingsNavRenderedItem[] = OSS_NAV_ITEMS.filter(
     (item) =>
       !isSettingsPageHidden(item.to, featureFlags) &&
       (!isLockedToCloud || item.to === LOCKED_CLOUD_SETTINGS_NAV_PATH) &&
@@ -55,4 +74,12 @@ export function useSettingsNavItems(): SettingsNavRenderedItem[] {
 
     return { type: "item", item: renamedItem };
   });
+
+  return [
+    ...ossItems,
+    ...editionItems.map((item): SettingsNavRenderedItem => ({
+      type: "item",
+      item,
+    })),
+  ];
 }

@@ -30,6 +30,7 @@ import {
 } from "./canvas-extensions-handlers";
 
 import { PROJECTS_HANDLERS, resetMockProjects } from "./projects-handlers";
+import { EDITION_HANDLERS } from "./edition-handlers";
 
 export const handlers = [
   ...FILE_SERVICE_HANDLERS,
@@ -46,6 +47,7 @@ export const handlers = [
   ...WORKSPACES_HANDLERS,
   ...CANVAS_EXTENSIONS_HANDLERS,
   ...PROJECTS_HANDLERS,
+  ...EDITION_HANDLERS,
 ];
 
 export {

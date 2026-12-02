@@ -26,6 +26,18 @@ export function formatEventTimestamp(
   );
 }
 
+/** Only the day of a timestamp, e.g. for a narrow table column. */
+export function formatEventDate(
+  timestamp?: string,
+  locale?: string,
+): string | null {
+  return (
+    parseEventTimestamp(timestamp)?.toLocaleDateString(locale, {
+      dateStyle: "medium",
+    }) ?? null
+  );
+}
+
 export function formatRelativeEventTimestamp(
   timestamp: string | undefined,
   locale: string | undefined,

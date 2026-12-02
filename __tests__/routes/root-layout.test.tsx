@@ -1,11 +1,21 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { act, fireEvent, render, screen } from "@testing-library/react";
+import {
+  act,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+} from "@testing-library/react";
+import { http, HttpResponse } from "msw";
 import { type ReactNode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createRoutesStub, data, Link } from "react-router";
 import MainApp, { ErrorBoundary } from "#/routes/root-layout";
 import { ActiveBackendProvider } from "#/contexts/active-backend-context";
 import { I18nKey } from "#/i18n/declaration";
+import { server } from "#/mocks/node";
+import { EDITION_QUERY_KEYS } from "#/hooks/query/query-keys";
+import { MOCK_EDITION_CAPABILITIES } from "#/fixtures/edition";
 
 const useConfigMock = vi.fn();
 const useSettingsMock = vi.fn();
@@ -168,8 +178,7 @@ const RouterStub = createRoutesStub([
   },
 ]);
 
-function renderMainApp(path = "/") {
-  const queryClient = new QueryClient();
+function renderMainApp(path = "/", queryClient = new QueryClient()) {
   return render(
     <QueryClientProvider client={queryClient}>
       <ActiveBackendProvider>
@@ -581,6 +590,75 @@ describe("root layout", () => {
       expect(screen.getByTestId("root-layout")).not.toHaveClass(
         "app-shell-titlebar-inset",
       );
+    });
+  });
+
+  describe("signed-in session on an edition gateway", () => {
+    const ORIGINAL_LOCATION = window.location;
+    const unauthorized = () =>
+      HttpResponse.json({ detail: "Not authenticated" }, { status: 401 });
+
+    function stubLocationAssign() {
+      const assign = vi.fn();
+      Object.defineProperty(window, "location", {
+        configurable: true,
+        value: { ...ORIGINAL_LOCATION, assign },
+      });
+      return assign;
+    }
+
+    afterEach(() => {
+      Object.defineProperty(window, "location", {
+        configurable: true,
+        value: ORIGINAL_LOCATION,
+      });
+    });
+
+    it("sends the browser to sign in when the gateway ends the session", async () => {
+      // Arrange
+      const assign = stubLocationAssign();
+      server.use(
+        http.get("*/api/edition/v1/capabilities", () =>
+          HttpResponse.json(MOCK_EDITION_CAPABILITIES),
+        ),
+        http.get("*/api/edition/v1/me", unauthorized),
+      );
+
+      // Act
+      renderMainApp();
+
+      // Assert: once the shell listens, a refused call leads to sign-in.
+      await waitFor(async () => {
+        await fetch("/api/edition/v1/me");
+        expect(assign).toHaveBeenCalledWith(
+          expect.stringMatching(/^\/login\?returnTo=/),
+        );
+      });
+    });
+
+    it("leaves a Canvas that no gateway serves alone on a 401", async () => {
+      // Arrange
+      const assign = stubLocationAssign();
+      server.use(
+        http.get("*/api/edition/v1/capabilities", () =>
+          HttpResponse.json({ detail: "Not Found" }, { status: 404 }),
+        ),
+        http.get("*/api/settings", unauthorized),
+      );
+      const queryClient = new QueryClient();
+      renderMainApp("/", queryClient);
+      await waitFor(() =>
+        expect(
+          queryClient.getQueryState(EDITION_QUERY_KEYS.capabilities)?.status,
+        ).toBe("success"),
+      );
+      await act(async () => {});
+
+      // Act
+      await fetch("/api/settings");
+
+      // Assert
+      expect(assign).not.toHaveBeenCalled();
     });
   });
 });

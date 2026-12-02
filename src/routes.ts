@@ -36,6 +36,10 @@ export default [
       route("app", "routes/app-settings.tsx"),
       route("experimental", "routes/experimental-settings.tsx"),
       route("secrets", "routes/secrets-settings.tsx"),
+      // Edition gateway pages: they send people back to /settings when no
+      // gateway serves Canvas.
+      route("members", "routes/edition-members.tsx"),
+      route("api-keys", "routes/edition-api-keys.tsx"),
     ]),
     route("oauth/device/verify", "routes/device-verify.tsx"),
     route("automations", "routes/automations-list.tsx"),
