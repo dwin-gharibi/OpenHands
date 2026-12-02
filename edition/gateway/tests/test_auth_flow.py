@@ -191,7 +191,7 @@ async def test_logout_revokes_and_clears_site_data(client, db):
 
     assert r.status_code == 303
     assert r.headers["location"] == "/login"
-    assert r.headers["clear-site-data"] == '"storage"'
+    assert r.headers["clear-site-data"] == '"cache", "storage"'
     cleared = [a.strip().lower() for a in r.headers["set-cookie"].split(";")]
     assert cleared[0] == 'openhands_auth=""' or cleared[0] == "openhands_auth="
     assert "max-age=0" in cleared
@@ -216,7 +216,7 @@ async def test_logout_json_returns_204_and_needs_origin(client, db):
     r = await client.post(LOGOUT, json={}, headers=cookie(raw))
 
     assert r.status_code == 204
-    assert r.headers["clear-site-data"] == '"storage"'
+    assert r.headers["clear-site-data"] == '"cache", "storage"'
 
 
 async def test_get_logout_does_not_revoke(client, db):

@@ -163,7 +163,7 @@ async def logout(request: Request, db: Annotated[AsyncSession, Depends(get_db)])
     else:
         response = Response(status_code=204)
     clear_auth_cookie(response, settings)
-    response.headers["Clear-Site-Data"] = '"storage"'
+    response.headers["Clear-Site-Data"] = '"cache", "storage"'
     return response
 
 

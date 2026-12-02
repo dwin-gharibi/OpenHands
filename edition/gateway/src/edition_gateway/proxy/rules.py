@@ -9,21 +9,27 @@ reads, and it controls everything the workspace sends back. So:
   dropped, and forwarding headers are rebuilt from the request the gateway received.
 - **Answered by the gateway itself, never forwarded:** the Canvas extension API (an empty
   listing, else 403: Canvas would run an extension's code in this origin, and the agent can
-  write it) and service worker scripts from the ingress (403).
+  write it); and a request for a service worker script (``Service-Worker: script``, 403) to the
+  ingress, or to exactly ``/vscode``, whose default scope would be ``/``.
 - **Answers relayed to the browser:**
-  - From either upstream, no hop-by-hop headers, nor any header that would change the
-    browser's state for the whole site or report on it (``_NEVER_RELAYED``: the gateway's own
-    sign-in mark, ``Clear-Site-Data``, ``Strict-Transport-Security``, ``Refresh``, ``Link``,
-    ``Alt-Svc``, ``NEL``, ``Report-To``, ``Reporting-Endpoints``, CSP report-only).
-  - From the ingress, no cookies, CORS grants or service-worker scope, and every answer
-    sandboxed: CSP ``sandbox`` (replacing the workspace's own policy on workspace files, added
-    beside it elsewhere), ``nosniff`` and CORP ``same-origin``. Canvas reads those answers with
-    fetch, XHR, EventSource and WebSocket, where a response's CSP has no effect. A workspace
-    file that is exactly ``application/pdf`` gets no CSP, leaving it to the browser's built-in
-    PDF viewer, as Canvas's preview expects: ``nosniff`` keeps the browser from reading it as
-    anything else, and a PDF's own scripts run in the viewer, not in this origin.
-  - From the editor, only its own cookies; any service-worker scope becomes exactly
-    ``/vscode/``; ``Referrer-Policy: no-referrer`` (its URLs carry a token).
+  - From either upstream: no hop-by-hop header, nor any header that changes the browser's
+    state for the whole site or reports on it (``_NEVER_RELAYED``: the gateway's own sign-in
+    mark, ``Clear-Site-Data``, ``Strict-Transport-Security``, ``Refresh``, ``Link``,
+    ``Alt-Svc``, ``NEL``, ``Report-To``, ``Reporting-Endpoints``, CSP report-only,
+    ``Accept-CH``, ``Critical-CH``, ``Set-Login``). The workspace's ``Cache-Control``,
+    ``Expires`` and ``Service-Worker-Allowed`` are dropped too, and every answer gets
+    ``Cache-Control: private, no-store``: what a person's workspace says is kept by no cache.
+  - From the ingress: no cookies and no CORS grants, and every answer sandboxed: CSP
+    ``sandbox`` (replacing the workspace's own policy on workspace files, added beside it
+    elsewhere), ``nosniff`` and CORP ``same-origin``. Canvas reads those answers with fetch,
+    XHR, EventSource and WebSocket, where a response's CSP has no effect. A workspace file whose
+    relayed ``Content-Type`` is exactly ``application/pdf`` gets no CSP, leaving it to the
+    browser's built-in PDF viewer, as Canvas's preview expects: ``nosniff`` keeps the browser
+    from reading it as anything else, and a PDF's own scripts run in the viewer, not in this
+    origin.
+  - From the editor: only its own cookies; ``Service-Worker-Allowed: /vscode/`` on every answer,
+    so no worker script it serves can control a page outside ``/vscode/``; and
+    ``Referrer-Policy: no-referrer`` (its URLs carry a token).
 """
 
 import json
@@ -72,6 +78,7 @@ SAME_ORIGIN = "same-origin"
 NO_REFERRER = "no-referrer"
 SERVICE_WORKER_ALLOWED = "service-worker-allowed"
 EDITOR_WORKER_SCOPE = VSCODE_BASE_PATH + "/"
+NO_STORE = "private, no-store"
 PDF = "application/pdf"
 
 HOP_BY_HOP = frozenset(
@@ -93,7 +100,8 @@ _NOT_FORWARDED = frozenset(
     {"host", "cookie", "authorization", "x-session-api-key", "forwarded", "expect"}
 )
 # Response headers never relayed from a workspace: set by the gateway's own server, or only by
-# the gateway, or changing the browser's state for the whole site (or reporting on it).
+# the gateway; changing the browser's state for the whole site, or reporting on it; or decided
+# by the gateway (caching: every relayed answer gets NO_STORE; service-worker scope).
 _NEVER_RELAYED = frozenset(
     {
         "date",
@@ -108,6 +116,12 @@ _NEVER_RELAYED = frozenset(
         "report-to",
         "reporting-endpoints",
         "content-security-policy-report-only",
+        "accept-ch",
+        "critical-ch",
+        "set-login",
+        "cache-control",
+        "expires",
+        SERVICE_WORKER_ALLOWED,
     }
 )
 
@@ -133,11 +147,12 @@ def is_workspace_file(path: str) -> bool:
 
 
 def refusal(conn: HTTPConnection, upstream: Upstream) -> str | None:
-    """Why an ingress request is refused outright, or None: a service worker script from the
-    workspace would let a page control every path here, ``/login`` included."""
-    if upstream is Upstream.INGRESS and (
-        conn.headers.get("service-worker", "").strip().lower() == "script"
-    ):
+    """Why a request is refused outright, or None: a service worker script from the ingress, or
+    at exactly ``/vscode`` (whose default scope is ``/``), would let a page control every path
+    here, ``/login`` included. The editor's own workers live under ``/vscode/``."""
+    if conn.headers.get("service-worker", "").strip().lower() != "script":
+        return None
+    if upstream is Upstream.INGRESS or conn.url.path == VSCODE_BASE_PATH:
         return SERVICE_WORKERS_REFUSED
     return None
 
@@ -233,12 +248,6 @@ def response_headers(
     )
     ingress = upstream is Upstream.INGRESS
     workspace_file = ingress and is_workspace_file(path)
-    content_types = [value for name, value in decoded if name == "content-type"]
-    # Exactly one Content-Type, exactly the PDF type: the browser cannot read it as a page.
-    previewable_pdf = workspace_file and [t.strip().lower() for t in content_types] == [
-        PDF.encode()
-    ]
-    worker_scope = False
     kept = []
     for name, value in decoded:
         if name in HOP_BY_HOP or name in listed or name in _NEVER_RELAYED:
@@ -246,9 +255,6 @@ def response_headers(
         if name == "set-cookie":
             if not ingress and _cookie_name(value).startswith(EDITOR_COOKIE_PREFIX):
                 kept.append((b"set-cookie", value))
-            continue
-        if name == SERVICE_WORKER_ALLOWED:
-            worker_scope = True  # dropped from the ingress, replaced for the editor (below)
             continue
         if ingress and (
             name.startswith("access-control-")
@@ -259,6 +265,11 @@ def response_headers(
         if not ingress and name == "referrer-policy":
             continue
         kept.append((name.encode("latin-1"), value))
+    # Exactly one Content-Type as relayed, exactly the PDF type: the browser cannot read it as a
+    # page.
+    content_types = [value.strip().lower() for name, value in kept if name == b"content-type"]
+    previewable_pdf = workspace_file and content_types == [PDF.encode()]
+    kept.append((b"cache-control", NO_STORE.encode()))
     if ingress:
         if not previewable_pdf:
             kept.append((b"content-security-policy", SANDBOX_POLICY.encode()))
@@ -267,10 +278,10 @@ def response_headers(
             (b"cross-origin-resource-policy", SAME_ORIGIN.encode()),
         ]
     else:
-        if worker_scope:
-            # Never derived from the editor's value: parsers disagree on encoded '?', '#' and
-            # tabs around dot segments, so any scope it asks for becomes exactly this.
-            kept.append((SERVICE_WORKER_ALLOWED.encode(), EDITOR_WORKER_SCOPE.encode()))
+        # On every editor answer, and never derived from the editor's own value (parsers
+        # disagree on encoded '?', '#' and tabs around dot segments): a script it serves where
+        # the default scope is wider, such as exactly /vscode, still controls nothing outside.
+        kept.append((SERVICE_WORKER_ALLOWED.encode(), EDITOR_WORKER_SCOPE.encode()))
         kept.append((b"referrer-policy", NO_REFERRER.encode()))
     return kept
 

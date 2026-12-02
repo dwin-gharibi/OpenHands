@@ -26,7 +26,7 @@ async def _in_org(request: Request, db: AsyncSession) -> RequestIdentity:
 async def workspace_status(request: Request, db: Db) -> dict:
     """``{status, error}``. Reading it never starts the workspace, nor creates its record: a
     workspace that does not exist yet is ``stopped``. A running workspace that did not answer
-    the proxy is ``running`` with an error."""
+    the proxy, and still fails the liveness check, is ``running`` with an error."""
     identity = await _in_org(request, db)
     assert identity.org is not None
     found = await db.execute(
@@ -39,7 +39,7 @@ async def workspace_status(request: Request, db: Db) -> dict:
     state = await gateway.workspaces.status(ws_id) if ws_id else None
     if state is None:
         return {"status": "stopped", "error": None}
-    if gateway.proxy.not_answering(ws_id, state):
+    if await gateway.proxy.still_not_answering(ws_id, state):
         return {"status": state.status, "error": WORKSPACE_NOT_ANSWERING}
     return {"status": state.status, "error": state.error}
 
@@ -55,10 +55,15 @@ async def workspace_start(request: Request, db: Db) -> dict:
 
 @router.post("/workspace/restart", status_code=202)
 async def workspace_restart(request: Request, db: Db) -> dict:
-    """Stops the workspace and starts it again, in the background, keeping its keys and
-    volumes: for a running workspace that does not answer (the starting page's "Try again")."""
+    """The starting page's "Try again" for a running workspace that does not answer: stops it
+    and starts it again, in the background, keeping its keys and volumes. Only while it is
+    still not answering; otherwise this is a start: nothing happens to a workspace that runs and
+    answers, and a stopped one starts."""
     identity = await _in_org(request, db)
-    gateway = request.app.state.gateway
-    ws, _ = await gateway.proxy.own_workspace(identity, start=False)
-    gateway.proxy.trigger_restart(ws.id)
-    return {"status": "starting"}
+    proxy = request.app.state.gateway.proxy
+    ws, state = await proxy.own_workspace(identity, start=False)
+    if await proxy.still_not_answering(ws.id, state):
+        proxy.trigger_restart(ws.id)
+        return {"status": "starting"}
+    _, state = await proxy.own_workspace(identity, retry=True)
+    return {"status": "running" if is_running(state) else "starting"}

@@ -261,7 +261,11 @@ class FakeIngressServer(Upstream):
         if path == "/api/respond":
             return _as_told(request)
         if path == "/api/stream":
-            return StreamingResponse(self._events(), media_type="text/event-stream")
+            return StreamingResponse(
+                self._events(),
+                media_type="text/event-stream",
+                headers={"Cache-Control": "no-cache"},
+            )
         parts = path.split("/")
         if parts[1:3] == ["api", "conversations"] and parts[4:5] == ["workspace"]:
             return self._workspace_file(request)
@@ -270,7 +274,7 @@ class FakeIngressServer(Upstream):
     @staticmethod
     def _workspace_file(request: Request) -> Response:
         """An agent-written file: a PDF for ``*.pdf``, else an HTML page. ``?also=<type>`` adds
-        a second Content-Type header."""
+        a second Content-Type header, ``?connection=<names>`` a ``Connection`` header."""
         if request.url.path.endswith(".pdf"):
             response = Response(b"%PDF-1.4\n%%EOF\n", media_type="application/pdf")
         else:
@@ -281,6 +285,10 @@ class FakeIngressServer(Upstream):
             )
         if "also" in request.query_params:
             response.raw_headers.append((b"content-type", request.query_params["also"].encode()))
+        if "connection" in request.query_params:
+            response.raw_headers.append(
+                (b"connection", request.query_params["connection"].encode())
+            )
         return response
 
     async def _agent_server(self, request: Request, seen: Seen) -> Response:

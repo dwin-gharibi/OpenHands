@@ -30,6 +30,7 @@ from edition_gateway.identity.api_keys import ApiKeyService
 from edition_gateway.identity.orgs import OrgService
 from edition_gateway.identity.sessions import SessionService
 from edition_gateway.identity.users import UserService
+from edition_gateway.proxy.rules import WORKSPACE_NOT_ANSWERING
 from edition_gateway.workspaces import keys
 from edition_gateway.workspaces.manager import START_FAILED
 from servers import (
@@ -247,6 +248,21 @@ async def handshake_refusal(server, path: str, person: Person | None, origin: st
     return refused.value.response
 
 
+def nowhere() -> str:
+    """A base URL where nothing listens: a workspace upstream that does not answer."""
+    sock = bind_loopback()
+    url = f"http://{LOOPBACK}:{sock.getsockname()[1]}"
+    sock.close()
+    return url
+
+
+def starting_message(page: str) -> str:
+    """What the starting page says about the workspace."""
+    found = re.search(r'<p id="starting-state"[^>]*>(.*?)</p>', page, re.DOTALL)
+    assert found is not None
+    return found.group(1)
+
+
 def hold_starts(driver: PortDriver) -> asyncio.Event:
     """Workspace starts wait inside the driver until the returned event is set."""
     release = asyncio.Event()
@@ -346,6 +362,7 @@ async def test_sse_streams_incrementally(http, gateway, people):
 
     async with http.stream("GET", "/api/stream", headers=people.alice.cookie) as r:
         assert r.headers["content-type"].startswith("text/event-stream")
+        assert r.headers.get_list("cache-control") == ["private, no-store"]
         async for chunk in r.aiter_raw():
             arrivals.append((loop.time(), chunk))
 
@@ -460,12 +477,15 @@ async def test_workspace_pdfs_previewable_html_sandboxed(http, gateway, people):
     pdf_elsewhere = await http.get(
         "/api/respond", params={"type": "application/pdf"}, headers=people.alice.cookie
     )
+    pdf_type_not_relayed = await http.get(
+        f"{files}/report.pdf", params={"connection": "content-type"}, headers=people.alice.cookie
+    )
 
     # Canvas previews PDFs in the browser's own viewer; nosniff keeps them PDFs.
     assert (pdf.status_code, pdf.headers["content-type"]) == (200, "application/pdf")
     assert "content-security-policy" not in pdf.headers
     assert pdf.headers["x-content-type-options"] == "nosniff"
-    for page in (html, pdf_or_html, pdf_elsewhere):
+    for page in (html, pdf_or_html, pdf_elsewhere, pdf_type_not_relayed):
         assert page.headers.get_list("content-security-policy") == ["sandbox"]
 
 
@@ -482,8 +502,13 @@ async def test_relayed_answers_never_set_browser_state(http, gateway, people):
         "Report-To": '{"group": "x", "max_age": 86400}',
         "Reporting-Endpoints": 'x="http://evil.example/reports"',
         "Content-Security-Policy-Report-Only": "default-src 'none'; report-uri /x",
+        "Accept-CH": "Sec-CH-UA-Model",
+        "Critical-CH": "Sec-CH-UA-Model",
+        "Set-Login": "logged-in",
+        "Expires": "Thu, 01 Jan 2099 00:00:00 GMT",
     }
     asked = [("header", f"{name}: {value}") for name, value in set_by_upstream.items()]
+    asked.append(("header", "Cache-Control: public, max-age=31536000"))
 
     answers = [
         await http.get(path, params=asked, headers=people.alice.cookie)
@@ -493,6 +518,8 @@ async def test_relayed_answers_never_set_browser_state(http, gateway, people):
     for answer in answers:
         assert answer.status_code == 200
         assert [name for name in set_by_upstream if name in answer.headers] == []
+        # Nothing a person's workspace answers is kept by a cache.
+        assert answer.headers.get_list("cache-control") == ["private, no-store"]
 
 
 async def test_every_ingress_answer_sandboxed(http, gateway, people):
@@ -547,6 +574,29 @@ async def test_extension_api_answered_by_gateway(http, gateway, people, origin, 
     assert [r.status_code for r in respelled] == [403, 403, 403, 400]
     assert (listing.status_code, listing.json()) == (200, {"canvas_extensions": []})
     assert not [seen for seen in ingress_a.requests if "canvas-extensions" in seen.path]
+
+
+async def test_extension_listing_never_creates_or_starts_a_workspace(
+    http, gateway, driver, people, monkeypatch
+):
+    looked_up = []
+    own_workspace = gateway.proxy.own_workspace
+
+    async def recording(*args, **kwargs):
+        looked_up.append(args)
+        return await own_workspace(*args, **kwargs)
+
+    monkeypatch.setattr(gateway.proxy, "own_workspace", recording)
+
+    polls = [
+        await http.get("/api/canvas-extensions/installed", headers=people.alice.cookie)
+        for _ in range(3)
+    ]
+    await asyncio.sleep(0.2)  # long enough for a triggered start to reach the driver
+
+    assert [poll.json() for poll in polls] == [{"canvas_extensions": []}] * 3
+    assert looked_up == [] and driver.start_calls == []
+    assert await workspaces_of(gateway, people.alice.user) == []
 
 
 async def test_expired_session_api_401_json(http, server, gateway, driver, people, origin):
@@ -633,6 +683,26 @@ async def test_proxied_traffic_records_activity(http, server, gateway, people, o
     for ws in (alice_ws, bob_ws):
         last = clock.as_utc((await workspace_row(gateway, ws.id)).last_active_at)
         assert last > long_ago + timedelta(hours=23)
+
+
+async def test_failing_activity_record_never_fails_the_answer(
+    http, server, gateway, people, origin, caplog, monkeypatch
+):
+    await running(gateway, people.alice, people.org)
+
+    async def database_gone(ws_id: str) -> None:
+        raise RuntimeError("database is gone")
+
+    monkeypatch.setattr(gateway.workspaces, "touch", database_gone)
+
+    answer = await http.get("/api/echo/x", headers=people.alice.cookie)
+    async with ws_connect(server, "/sockets/events/x", people.alice, origin) as sock:
+        await sock.send("ping")
+        echoed = json.loads(await sock.recv())
+
+    assert (answer.status_code, answer.json()["path"]) == (200, "/api/echo/x")
+    assert echoed == {"server": "ingress-a", "echo": "ping"}
+    assert "Could not record workspace activity: RuntimeError" in caplog.text
 
 
 # --- WebSocket proxy -------------------------------------------------------------------------
@@ -817,6 +887,9 @@ async def test_service_workers_confined_to_the_editor(http, gateway, people, ing
 
     worker_from_api = await http.get("/api/sw.js", headers=as_worker)
     worker_from_editor = await http.get("/vscode/respond", headers=as_worker)
+    worker_at_editor_root = await http.get("/vscode", params={"sw": "1"}, headers=as_worker)
+    editor_root = await http.get("/vscode", headers=cookie)
+    unscoped = await http.get("/vscode/respond", headers=cookie)
     from_api = await http.get("/api/respond", **widening("/"))
     from_editor = [
         await http.get("/vscode/respond", **widening(scope))
@@ -834,9 +907,14 @@ async def test_service_workers_confined_to_the_editor(http, gateway, people, ing
     assert worker_from_api.status_code == 403
     assert ingress_a.seen("/api/sw.js") == []
     assert worker_from_editor.status_code == 200
+    # A worker script at exactly /vscode would have / as its default scope.
+    assert worker_at_editor_root.status_code == 403
+    assert [seen.path for seen in editor.requests if seen.header("service-worker")] == [
+        "/vscode/respond"
+    ]
     assert (from_api.status_code, from_api.headers.get_list("service-worker-allowed")) == (200, [])
-    # Whatever scope the editor asks for, its workers get exactly /vscode/.
-    for answer in from_editor:
+    # Every editor answer limits its workers to exactly /vscode/, whatever the editor asks for.
+    for answer in (*from_editor, editor_root, unscoped):
         assert answer.headers.get_list("service-worker-allowed") == ["/vscode/"]
 
 
@@ -1024,9 +1102,7 @@ async def test_unreachable_workspace_untouched_and_restart_recovers(
     async with gateway.db() as db:
         await db.execute(update(Workspace).values(last_active_at=long_ago))
     # Its container runs, but nothing answers on its ingress any more...
-    nothing = bind_loopback()
-    driver.upstreams[people.alice.user.id] = (f"http://{LOOPBACK}:{nothing.getsockname()[1]}", "")
-    nothing.close()
+    driver.upstreams[people.alice.user.id] = (nowhere(), "")
 
     async def answers_again() -> None:  # ...until the container starts again.
         driver.route(people.alice.user.id, ingress_a, editor)
@@ -1046,6 +1122,8 @@ async def test_unreachable_workspace_untouched_and_restart_recovers(
     assert status.json() == {"status": "running", "error": not_answering}
     # The starting page shows it, and its "Try again" restarts a running workspace.
     assert not_answering in page.text and 'data-status="running"' in page.text
+    assert "not responding" in starting_message(page.text)
+    assert "could not be started" not in starting_message(page.text)
     assert '"/api/edition/v1/workspace/restart"' in page.text
     assert started.status_code == 202 and len(driver.start_calls) == 1  # a start changes nothing
     last_active = clock.as_utc((await workspace_row(gateway, ws.id)).last_active_at)
@@ -1067,9 +1145,7 @@ async def test_dead_workspace_started_again_answers_without_restart(
     ws = await running(gateway, people.alice, people.org)
     # Its container died, and nothing answers on its ingress...
     driver.containers[ws.id].status = "exited"
-    nothing = bind_loopback()
-    driver.upstreams[people.alice.user.id] = (f"http://{LOOPBACK}:{nothing.getsockname()[1]}", "")
-    nothing.close()
+    driver.upstreams[people.alice.user.id] = (nowhere(), "")
 
     async def answers_again() -> None:  # ...until the container starts again.
         driver.route(people.alice.user.id, ingress_a, editor)
@@ -1084,6 +1160,72 @@ async def test_dead_workspace_started_again_answers_without_restart(
     page = await http.get("/", headers=people.alice.cookie)
     assert "__AGENT_CANVAS_EDITION__" in page.text
     assert len(driver.start_calls) == 2 and ("stop", ws.id) not in driver.calls
+
+
+@EDITOR_ON
+async def test_editor_not_answering_alone_is_no_workspace_failure(
+    http, gateway, driver, people, ingress_a
+):
+    await running(gateway, people.alice, people.org)
+    driver.upstreams[people.alice.user.id] = (ingress_a.url, nowhere())
+
+    editor_page = await http.get("/vscode/", headers=people.alice.cookie)
+    status = await http.get(f"{V1}/workspace/status", headers=people.alice.cookie)
+    await asyncio.sleep(0.2)  # long enough for a triggered start to reach the driver
+
+    # The workspace still answers its liveness check: only that request failed.
+    assert editor_page.status_code == 502
+    assert status.json() == {"status": "running", "error": None}
+    assert len(driver.start_calls) == 1
+
+
+async def test_not_answering_rechecked_then_forgotten(
+    http, gateway, driver, people, ingress_a, editor, monkeypatch
+):
+    ws = await running(gateway, people.alice, people.org)
+    status = f"{V1}/workspace/status"
+    driver.upstreams[people.alice.user.id] = (nowhere(), "")
+
+    await http.get("/api/echo/x", headers=people.alice.cookie)
+    reported = (await http.get(status, headers=people.alice.cookie)).json()
+    # It answers again by itself, with no restart: the next report checks, and forgets it.
+    driver.route(people.alice.user.id, ingress_a, editor)
+    recovered = (await http.get(status, headers=people.alice.cookie)).json()
+    page = await http.get("/", headers=people.alice.cookie)
+    # Unreachable again: remembered, but not for long.
+    driver.upstreams[people.alice.user.id] = (nowhere(), "")
+    await http.get("/api/echo/x", headers=people.alice.cookie)
+    again = (await http.get(status, headers=people.alice.cookie)).json()
+    later = clock.utcnow() + timedelta(seconds=31)
+    monkeypatch.setattr(clock, "utcnow", lambda: later)
+    expired = (await http.get(status, headers=people.alice.cookie)).json()
+
+    assert reported == again == {"status": "running", "error": WORKSPACE_NOT_ANSWERING}
+    assert recovered == expired == {"status": "running", "error": None}
+    assert "__AGENT_CANVAS_EDITION__" in page.text
+    assert len(driver.start_calls) == 1 and ("stop", ws.id) not in driver.calls
+
+
+async def test_restart_is_a_start_unless_the_workspace_is_not_answering(
+    http, gateway, driver, people, origin, ingress_a, editor
+):
+    writes = {**people.alice.cookie, "Origin": origin, "X-Requested-With": "openhands-edition"}
+
+    first = await http.post(f"{V1}/workspace/restart", headers=writes)
+    await status_until(http, people.alice, "running")
+    again = await http.post(f"{V1}/workspace/restart", headers=writes)
+    # Reported as not answering, then answering again by itself before "Try again".
+    driver.upstreams[people.alice.user.id] = (nowhere(), "")
+    await http.get("/api/echo/x", headers=people.alice.cookie)
+    driver.route(people.alice.user.id, ingress_a, editor)
+    recovered = await http.post(f"{V1}/workspace/restart", headers=writes)
+    await asyncio.sleep(0.2)  # long enough for anything it triggered to reach the driver
+
+    # Stopped, it starts; running and answering, nothing happens to it.
+    assert (first.status_code, first.json()) == (202, {"status": "starting"})
+    assert again.json() == recovered.json() == {"status": "running"}
+    assert len(driver.start_calls) == 1
+    assert [call for call in driver.calls if call[0] == "stop"] == []
 
 
 async def test_head_page_load_never_starts(http, driver, people):

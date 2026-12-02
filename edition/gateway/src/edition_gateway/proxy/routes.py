@@ -11,11 +11,13 @@ HTTP and WebSocket alike, a request:
 4. reaches the caller's own workspace in that org and no other. While it is not running, the
    answer is 503 with ``Retry-After`` and a start is triggered; right after a failed start, the
    answer reports the failure and nothing starts until the cool-down ends or the person retries.
-   A running workspace that does not answer is reported as such (503) and is not touched: if a
-   start does not bring it back, the person restarts it.
+   When a running workspace cannot be reached, its ingress gets a liveness check: if that fails
+   too, the workspace is reported as not answering (503) and a start is triggered, else only
+   this request failed (502). Either way it is not touched: activity is recorded only once the
+   workspace answers, and recording it never fails the answer.
 
 The gateway answers the Canvas extension API itself, and refuses service worker scripts from the
-ingress (``rules``): neither is ever forwarded.
+ingress or at exactly ``/vscode`` (``rules``): none of these is ever forwarded.
 """
 
 import logging
@@ -150,13 +152,12 @@ async def proxy_http(request: Request, upstream: Upstream) -> Response:
         headers = rules.request_headers(request, upstream, key)
         response = await gateway.proxy.forward(request, upstream, base_url, headers)
     except UpstreamUnavailable:
-        _did_not_answer(gateway, ws, state)
-        return not_answering()
+        return await _unanswered(gateway, ws, state)
     except UpstreamFailed as exc:
         log.warning("Workspace %s did not answer: %s", ws.id, exc)
         return answer(502, NOT_ANSWERED)
     gateway.proxy.answered(ws.id)
-    await gateway.workspaces.touch(ws.id)  # activity: the workspace answered
+    await _record_activity(gateway, ws.id)
     return response
 
 
@@ -209,8 +210,7 @@ async def proxy_socket(websocket: WebSocket, upstream: Upstream) -> None:
         await ws_proxy.deny(websocket, answer(exc.response.status_code, "The workspace refused"))
         return
     except (UpstreamUnavailable, OSError, TimeoutError):
-        _did_not_answer(gateway, ws, state)
-        await ws_proxy.deny(websocket, not_answering())
+        await ws_proxy.deny(websocket, await _unanswered(gateway, ws, state))
         return
     except InvalidHandshake as exc:
         log.warning("Workspace %s did not answer a socket: %s", ws.id, type(exc).__name__)
@@ -219,7 +219,7 @@ async def proxy_socket(websocket: WebSocket, upstream: Upstream) -> None:
     gateway.proxy.answered(ws.id)
     async with connection:
         await websocket.accept(subprotocol=connection.subprotocol)
-        await gateway.workspaces.touch(ws.id)
+        await _record_activity(gateway, ws.id)
         await ws_proxy.relay(
             websocket,
             connection,
@@ -228,12 +228,24 @@ async def proxy_socket(websocket: WebSocket, upstream: Upstream) -> None:
         )
 
 
-def _did_not_answer(gateway, ws: Workspace, state: WorkspaceState | None) -> None:
-    """Remember the running workspace as not answering, and start it: a stopped or dead
+async def _unanswered(gateway, ws: Workspace, state: WorkspaceState | None) -> JSONResponse:
+    """The answer to a request a running workspace did not take. When its ingress fails the
+    liveness check too, it is remembered as not answering, and started: a stopped or dead
     container, or (Docker mode) a lost network attachment, recovers that way. A container that
     runs but does not answer needs a restart (``POST /api/edition/v1/workspace/restart``)."""
+    if await gateway.proxy.alive(ws):
+        return answer(502, NOT_ANSWERED)
     gateway.proxy.did_not_answer(ws.id, state)
     gateway.proxy.trigger_start(ws.id)
+    return not_answering()
+
+
+async def _record_activity(gateway, ws_id: str) -> None:
+    """The workspace answered: record it, without ever failing the answer."""
+    try:
+        await gateway.workspaces.touch(ws_id)
+    except Exception as exc:
+        log.warning("Could not record workspace activity: %s", type(exc).__name__)
 
 
 async def _upstream_base(gateway, ws: Workspace, upstream: Upstream) -> str:

@@ -3,7 +3,7 @@ client for every workspace upstream and the workspace starts it triggered."""
 
 import asyncio
 import logging
-from datetime import datetime
+from datetime import datetime, timedelta
 from urllib.parse import quote
 
 import httpx
@@ -25,6 +25,11 @@ CONNECT_TIMEOUT_S = 10.0
 # After a failed start, traffic does not start the workspace again for this long; the person's
 # explicit "Try again" (POST /workspace/start) still does at once.
 START_RETRY_COOL_DOWN_S = 60.0
+# A running workspace that did not answer is reported as such for at most this long, and only
+# while its ingress also fails this liveness check.
+NOT_ANSWERING_FOR = timedelta(seconds=30)
+ALIVE_PATH = "/alive"
+ALIVE_TIMEOUT_S = 2.0
 
 
 class UpstreamUnavailable(Exception):
@@ -44,8 +49,10 @@ class WorkspaceProxy:
     starts the workspace in the background when it is not running (but not again right after a
     failed start).
 
-    A running workspace the proxy could not reach is remembered as not answering until a request
-    gets through or it runs anew; only a restart helps when its container still runs.
+    A running workspace the proxy could not reach, and whose ingress then failed a liveness
+    check, is remembered as not answering: for that run only, for at most ``NOT_ANSWERING_FOR``,
+    and until a request gets through or a liveness check passes. Only a restart helps when its
+    container still runs.
     """
 
     def __init__(
@@ -56,8 +63,8 @@ class WorkspaceProxy:
         self._client: httpx.AsyncClient | None = None
         self._starts: dict[str, asyncio.Task] = {}
         self._restarts: dict[str, asyncio.Task] = {}
-        # Workspace id -> when the run that did not answer began (its row's ``since``).
-        self._not_answering: dict[str, datetime | None] = {}
+        # Workspace id -> (when the run that did not answer began, when it did not answer).
+        self._not_answering: dict[str, tuple[datetime | None, datetime]] = {}
 
     @property
     def client(self) -> httpx.AsyncClient:
@@ -90,15 +97,42 @@ class WorkspaceProxy:
         return ws, state
 
     def not_answering(self, ws_id: str, state: WorkspaceState | None) -> bool:
-        """Whether this run of a running workspace did not answer the proxy."""
-        return (
-            is_running(state)
-            and ws_id in self._not_answering
-            and self._not_answering[ws_id] == state.since  # type: ignore[union-attr]
-        )
+        """Whether this run of a running workspace is remembered as not answering."""
+        noted = self._not_answering.get(ws_id)
+        if noted is None or not is_running(state):
+            return False
+        since, when = noted
+        expired = clock.utcnow() - when > NOT_ANSWERING_FOR
+        if expired or since != state.since:  # type: ignore[union-attr]
+            self.answered(ws_id)
+            return False
+        return True
+
+    async def still_not_answering(self, ws_id: str, state: WorkspaceState | None) -> bool:
+        """``not_answering``, checked again: a liveness check that passes forgets it."""
+        if not self.not_answering(ws_id, state):
+            return False
+        ws = await self.manager.get(ws_id)
+        if ws is not None and await self.alive(ws):
+            self.answered(ws_id)
+            return False
+        return True
+
+    async def alive(self, ws: Workspace) -> bool:
+        """Whether the workspace's ingress answers ``GET /alive`` within ``ALIVE_TIMEOUT_S``."""
+        try:
+            base_url = await self.manager.driver.ingress_url(ws)
+            answer = await self.client.get(
+                base_url.rstrip("/") + ALIVE_PATH,
+                headers=self.manager.workspace_headers(ws),
+                timeout=ALIVE_TIMEOUT_S,
+            )
+        except Exception:
+            return False
+        return answer.status_code == 200
 
     def did_not_answer(self, ws_id: str, state: WorkspaceState | None) -> None:
-        self._not_answering[ws_id] = state.since if state is not None else None
+        self._not_answering[ws_id] = (state.since if state is not None else None, clock.utcnow())
 
     def answered(self, ws_id: str) -> None:
         self._not_answering.pop(ws_id, None)

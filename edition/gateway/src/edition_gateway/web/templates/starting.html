@@ -3,7 +3,7 @@
 {% block body %}
 <div data-testid="edition-starting" data-status="{{ status }}">
 <h1>Starting your workspace</h1>
-<p id="starting-state" role="status" aria-live="polite">{% if error %}Your workspace could not be started.{% else %}This can take a minute the first time.{% endif %}</p>
+<p id="starting-state" role="status" aria-live="polite">{% if error and status == "running" %}Your workspace is not responding.{% elif error %}Your workspace could not be started.{% else %}This can take a minute the first time.{% endif %}</p>
 <p id="starting-error" class="error"{% if not error %} hidden{% endif %}>{{ error or "" }}</p>
 <button id="starting-retry" type="button"{% if not error %} hidden{% endif %}>Try again</button>
 <p class="muted"><a href="/logout">Sign out</a></p>
@@ -13,8 +13,8 @@
   var statusUrl = {{ status_url|tojson }};
   var startUrl = {{ start_url|tojson }};
   var restartUrl = {{ restart_url|tojson }};
-  // The workspace's status as last seen: a running workspace that does not answer is
-  // restarted; any other is started.
+  // The workspace's status as last seen. "Try again" restarts a running workspace that does
+  // not answer (the server checks it still does not), and starts any other.
   var status = {{ status|tojson }};
   var state = document.getElementById("starting-state");
   var error = document.getElementById("starting-error");
@@ -26,7 +26,9 @@
     window.location.assign("/login?returnTo=" + encodeURIComponent(here));
   }
   function showError(message) {
-    state.textContent = "Your workspace could not be started.";
+    state.textContent = status === "running"
+      ? "Your workspace is not responding."
+      : "Your workspace could not be started.";
     error.textContent = message || "Something went wrong.";
     error.hidden = false;
     retry.hidden = false;

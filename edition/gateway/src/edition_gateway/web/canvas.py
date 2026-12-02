@@ -128,7 +128,7 @@ async def page_load(request: Request) -> Response:
     ws, state = await gateway.proxy.own_workspace(identity, start=request.method == "GET")
     if not is_running(state):
         return starting_page(state)
-    if gateway.proxy.not_answering(ws.id, state):
+    if await gateway.proxy.still_not_answering(ws.id, state):
         return starting_page(state, rules.WORKSPACE_NOT_ANSWERING)
     return canvas_index(gateway.settings)
 
