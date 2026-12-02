@@ -1,8 +1,21 @@
-import { renderHook } from "@testing-library/react";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { act, renderHook, waitFor } from "@testing-library/react";
+import { http, HttpResponse } from "msw";
+import { type PropsWithChildren, useState } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { OSS_NAV_ITEMS } from "#/constants/settings-nav";
-import { useSettingsNavItems } from "#/hooks/use-settings-nav-items";
+import {
+  SettingsNavRenderedItem,
+  useSettingsNavItems,
+} from "#/hooks/use-settings-nav-items";
+import { useEditionMe } from "#/hooks/query/use-edition-me";
 import { WebClientConfig } from "#/api/option-service/option.types";
+import { server } from "#/mocks/node";
+import {
+  MOCK_EDITION_CAPABILITIES,
+  buildMockEditionMe,
+  setMockEditionGatewayFlag,
+} from "#/fixtures/edition";
 
 const useConfigMock = vi.fn();
 const useSettingsMock = vi.fn();
@@ -52,6 +65,18 @@ const openHandsSettings = {
   agent_settings: { agent_kind: "openhands" },
 };
 
+function QueryWrapper({ children }: PropsWithChildren) {
+  const [queryClient] = useState(
+    () => new QueryClient({ defaultOptions: { queries: { retry: false } } }),
+  );
+  return (
+    <QueryClientProvider client={queryClient}>{children}</QueryClientProvider>
+  );
+}
+
+const navPaths = (items: SettingsNavRenderedItem[]) =>
+  items.flatMap((entry) => (entry.type === "item" ? [entry.item.to] : []));
+
 describe("useSettingsNavItems", () => {
   beforeEach(() => {
     vi.clearAllMocks();
@@ -70,7 +95,9 @@ describe("useSettingsNavItems", () => {
   it("returns the LLM settings item unchanged on local backends", () => {
     useConfigMock.mockReturnValue({ data: createConfig() });
 
-    const { result } = renderHook(() => useSettingsNavItems());
+    const { result } = renderHook(() => useSettingsNavItems(), {
+      wrapper: QueryWrapper,
+    });
     const llmItem = result.current.find(
       (item) => item.type === "item" && item.item.to === "/settings/llm",
     );
@@ -89,7 +116,9 @@ describe("useSettingsNavItems", () => {
       orgId: "org-123",
     });
 
-    const { result } = renderHook(() => useSettingsNavItems());
+    const { result } = renderHook(() => useSettingsNavItems(), {
+      wrapper: QueryWrapper,
+    });
 
     // Agent profiles are available on cloud too (OpenHands #15060), so every
     // OSS item is present except Experimental (experimental features live on a local
@@ -110,7 +139,9 @@ describe("useSettingsNavItems", () => {
         backend: { kind },
         orgId: kind === "cloud" ? "org-123" : null,
       });
-      const paths = renderHook(() => useSettingsNavItems())
+      const paths = renderHook(() => useSettingsNavItems(), {
+        wrapper: QueryWrapper,
+      })
         .result.current.filter((item) => item.type === "item")
         .map((item) => (item.type === "item" ? item.item.to : null));
       // "Agent" IS the profile library; the old standalone /settings/agent
@@ -127,7 +158,9 @@ describe("useSettingsNavItems", () => {
       data: createConfig({ hide_llm_settings: true }),
     });
 
-    const { result } = renderHook(() => useSettingsNavItems());
+    const { result } = renderHook(() => useSettingsNavItems(), {
+      wrapper: QueryWrapper,
+    });
     const paths = result.current
       .filter((item) => item.type === "item")
       .map((item) => (item.type === "item" ? item.item.to : null));
@@ -140,7 +173,9 @@ describe("useSettingsNavItems", () => {
   it("never lists removed settings sub-pages", () => {
     useConfigMock.mockReturnValue({ data: createConfig() });
 
-    const { result } = renderHook(() => useSettingsNavItems());
+    const { result } = renderHook(() => useSettingsNavItems(), {
+      wrapper: QueryWrapper,
+    });
     const paths = result.current
       .filter((item) => item.type === "item")
       .map((item) => (item.type === "item" ? item.item.to : null));
@@ -162,7 +197,9 @@ describe("useSettingsNavItems", () => {
       activeProfile: { agent_kind: "acp", name: "MyClaude" },
     });
 
-    const { result } = renderHook(() => useSettingsNavItems());
+    const { result } = renderHook(() => useSettingsNavItems(), {
+      wrapper: QueryWrapper,
+    });
     const byPath = new Map(
       result.current
         .filter((item) => item.type === "item")
@@ -183,7 +220,9 @@ describe("useSettingsNavItems", () => {
   it("lists the Condenser page only on cloud backends", () => {
     useConfigMock.mockReturnValue({ data: createConfig() });
     const paths = () =>
-      renderHook(() => useSettingsNavItems()).result.current.map((item) =>
+      renderHook(() => useSettingsNavItems(), {
+        wrapper: QueryWrapper,
+      }).result.current.map((item) =>
         item.type === "item" ? item.item.to : null,
       );
 
@@ -207,12 +246,102 @@ describe("useSettingsNavItems", () => {
     });
 
     // Act
-    const { result } = renderHook(() => useSettingsNavItems());
+    const { result } = renderHook(() => useSettingsNavItems(), {
+      wrapper: QueryWrapper,
+    });
 
     // Assert
     const paths = result.current
       .filter((item) => item.type === "item")
       .map((item) => (item.type === "item" ? item.item.to : null));
     expect(paths).toEqual(["/settings/app"]);
+  });
+
+  describe("edition pages", () => {
+    const CAPABILITIES_URL = "*/api/edition/v1/capabilities";
+    const ME_URL = "*/api/edition/v1/me";
+
+    beforeEach(() => {
+      useConfigMock.mockReturnValue({ data: createConfig() });
+    });
+
+    afterEach(() => {
+      setMockEditionGatewayFlag(false);
+    });
+
+    it("adds nothing when Canvas is not served by an edition gateway", async () => {
+      // Arrange: a cloud backend, and no gateway flag in the page.
+      useActiveBackendMock.mockReturnValue({
+        backend: { kind: "cloud" },
+        orgId: "org-123",
+      });
+
+      // Act
+      const { result } = renderHook(() => useSettingsNavItems(), {
+        wrapper: QueryWrapper,
+      });
+      await act(async () => {});
+
+      // Assert: exactly the Canvas navigation of a cloud backend.
+      expect(result.current).toEqual(
+        OSS_NAV_ITEMS.filter(
+          (item) => item.to !== "/settings/experimental",
+        ).map((item) => ({ type: "item", item })),
+      );
+    });
+
+    it("lists Members and API keys for a person who can view members", async () => {
+      // Arrange
+      setMockEditionGatewayFlag(true);
+      server.use(
+        http.get(CAPABILITIES_URL, () =>
+          HttpResponse.json(MOCK_EDITION_CAPABILITIES),
+        ),
+        http.get(ME_URL, () =>
+          HttpResponse.json(buildMockEditionMe({ role: "member" })),
+        ),
+      );
+
+      // Act
+      const { result } = renderHook(() => useSettingsNavItems(), {
+        wrapper: QueryWrapper,
+      });
+
+      // Assert
+      await waitFor(() =>
+        expect(navPaths(result.current).slice(-2)).toEqual([
+          "/settings/members",
+          "/settings/api-keys",
+        ]),
+      );
+    });
+
+    it("lists only API keys for a person outside any organization", async () => {
+      // Arrange
+      setMockEditionGatewayFlag(true);
+      server.use(
+        http.get(CAPABILITIES_URL, () =>
+          HttpResponse.json(MOCK_EDITION_CAPABILITIES),
+        ),
+        http.get(ME_URL, () =>
+          HttpResponse.json({
+            ...buildMockEditionMe(),
+            active_org: null,
+            orgs: [],
+          }),
+        ),
+      );
+
+      // Act
+      const { result } = renderHook(
+        () => ({ items: useSettingsNavItems(), me: useEditionMe() }),
+        { wrapper: QueryWrapper },
+      );
+      await waitFor(() => expect(result.current.me.isSuccess).toBe(true));
+
+      // Assert
+      expect(navPaths(result.current.items)).toContain("/settings/api-keys");
+      expect(navPaths(result.current.items)).not.toContain("/settings/members");
+    });
   });
 });

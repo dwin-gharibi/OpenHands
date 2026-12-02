@@ -1,11 +1,23 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { act, fireEvent, render, screen } from "@testing-library/react";
+import {
+  act,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+} from "@testing-library/react";
+import { http, HttpResponse } from "msw";
 import { type ReactNode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createRoutesStub, data, Link } from "react-router";
 import MainApp, { ErrorBoundary } from "#/routes/root-layout";
 import { ActiveBackendProvider } from "#/contexts/active-backend-context";
 import { I18nKey } from "#/i18n/declaration";
+import { server } from "#/mocks/node";
+import {
+  MOCK_EDITION_CAPABILITIES,
+  setMockEditionGatewayFlag,
+} from "#/fixtures/edition";
 
 const useConfigMock = vi.fn();
 const useSettingsMock = vi.fn();
@@ -581,6 +593,77 @@ describe("root layout", () => {
       expect(screen.getByTestId("root-layout")).not.toHaveClass(
         "app-shell-titlebar-inset",
       );
+    });
+  });
+
+  describe("signed-in session on an edition gateway", () => {
+    const ORIGINAL_LOCATION = window.location;
+    const sessionRequired = () =>
+      HttpResponse.json(
+        { detail: "Not authenticated" },
+        { status: 401, headers: { "X-Edition-Auth": "login" } },
+      );
+
+    function stubLocationAssign() {
+      const assign = vi.fn();
+      Object.defineProperty(window, "location", {
+        configurable: true,
+        value: { ...ORIGINAL_LOCATION, assign },
+      });
+      return assign;
+    }
+
+    afterEach(() => {
+      setMockEditionGatewayFlag(false);
+      Object.defineProperty(window, "location", {
+        configurable: true,
+        value: ORIGINAL_LOCATION,
+      });
+    });
+
+    it("sends the browser to sign in when the gateway ends the session", async () => {
+      // Arrange
+      const assign = stubLocationAssign();
+      setMockEditionGatewayFlag(true);
+      server.use(
+        http.get("*/api/edition/v1/capabilities", () =>
+          HttpResponse.json(MOCK_EDITION_CAPABILITIES),
+        ),
+        http.get("*/api/edition/v1/me", sessionRequired),
+      );
+
+      // Act
+      renderMainApp();
+
+      // Assert: once the shell listens, a refused call leads to sign-in.
+      await waitFor(async () => {
+        await fetch("/api/edition/v1/me");
+        expect(assign).toHaveBeenCalledWith(
+          expect.stringMatching(/^\/login\?returnTo=/),
+        );
+      });
+    });
+
+    it("leaves a Canvas that no gateway serves alone, without probing for one", async () => {
+      // Arrange: no gateway injected its flag into the page.
+      const assign = stubLocationAssign();
+      let probes = 0;
+      server.use(
+        http.get("*/api/edition/v1/capabilities", () => {
+          probes += 1;
+          return HttpResponse.json(MOCK_EDITION_CAPABILITIES);
+        }),
+        http.get("*/api/settings", sessionRequired),
+      );
+      renderMainApp();
+      await act(async () => {});
+
+      // Act
+      await fetch("/api/settings");
+
+      // Assert
+      expect(assign).not.toHaveBeenCalled();
+      expect(probes).toBe(0);
     });
   });
 });

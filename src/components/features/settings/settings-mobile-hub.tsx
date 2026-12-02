@@ -7,6 +7,7 @@ import { AgentCanvasUpdateCard } from "#/components/features/settings/agent-canv
 import { BackendSyncedSettingsBadge } from "#/components/features/settings/backend-synced-settings-badge";
 import { CloudSettingsLink } from "#/components/features/settings/cloud-settings-link";
 import { IntegrationsSettingsLink } from "#/components/features/settings/integrations-settings-link";
+import { EditionOrgSwitcher } from "#/components/features/edition/edition-org-switcher";
 
 interface SettingsMobileHubProps {
   navigationItems: SettingsNavRenderedItem[];
@@ -26,6 +27,7 @@ export function SettingsMobileHub({ navigationItems }: SettingsMobileHubProps) {
       className="flex flex-col gap-4 px-4 py-2 lg:hidden"
     >
       <Typography.H2>{t(I18nKey.SETTINGS$TITLE)}</Typography.H2>
+      <EditionOrgSwitcher />
       <nav className="flex flex-col gap-0.5">
         {navItems.map((renderedItem) => (
           <SidebarNavLink

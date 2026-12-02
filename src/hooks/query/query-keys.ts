@@ -133,6 +133,17 @@ export const MARS_QUERY_KEYS = {
   sandboxSizes: ["mars", "sandbox-sizes"] as const,
 } as const;
 
+/** The edition gateway's admin API (`/api/edition/v1`). */
+export const EDITION_QUERY_KEYS = {
+  /** Whether an edition gateway serves Canvas; fetched once per session. */
+  capabilities: ["edition", "capabilities"] as const,
+  me: ["edition", "me"] as const,
+  members: (orgId: string) => ["edition", "orgs", orgId, "members"] as const,
+  invitations: (orgId: string) =>
+    ["edition", "orgs", orgId, "invitations"] as const,
+  apiKeys: ["edition", "api-keys"] as const,
+} as const;
+
 export const APP_UPDATE_QUERY_KEYS = {
   /** Latest published @openhands/agent-canvas version (npm `latest` dist-tag). */
   latestVersion: ["agent-canvas-latest-version"] as const,

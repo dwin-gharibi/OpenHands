@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  formatEventDate,
   formatEventTimestamp,
   formatRelativeEventTimestamp,
 } from "#/utils/format-event-timestamp";
@@ -19,6 +20,20 @@ describe("formatEventTimestamp", () => {
     expect(formatEventTimestamp("2026-04-16T19:32:29.828069", "en")).toBe(
       formatEventTimestamp("2026-04-16T19:32:29.828069Z", "en"),
     );
+  });
+});
+
+describe("formatEventDate", () => {
+  it("shows only the day, reading an offset-less timestamp as UTC", () => {
+    expect(formatEventDate("2026-11-28T23:30:00", "en")).toBe(
+      new Date("2026-11-28T23:30:00Z").toLocaleDateString("en", {
+        dateStyle: "medium",
+      }),
+    );
+  });
+
+  it("gives nothing for a timestamp it cannot read", () => {
+    expect(formatEventDate("not a date", "en")).toBeNull();
   });
 });
 

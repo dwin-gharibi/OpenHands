@@ -3,9 +3,15 @@ import {
   Brain,
   Container,
   FlaskConical,
+  KeyRound,
   Route as RouteIcon,
   Shield,
+  Users,
 } from "lucide-react";
+import {
+  EDITION_PERMISSIONS,
+  type EditionPermission,
+} from "#/api/edition/edition.types";
 import KeyIcon from "#/icons/key.svg?react";
 import MemoryIcon from "#/icons/memory_icon.svg?react";
 import CircuitIcon from "#/icons/u-circuit.svg?react";
@@ -88,6 +94,31 @@ export const OSS_NAV_ITEMS: SettingsNavItem[] = [
     to: "/settings/experimental",
     text: "SETTINGS$NAV_EXPERIMENTAL",
     subtitle: "SETTINGS$PAGE_EXPERIMENTAL_SUBLINE",
+  },
+];
+
+export interface EditionNavItem extends SettingsNavItem {
+  /** Listed only when the person's active org grants this permission. */
+  permission?: EditionPermission;
+}
+
+/**
+ * Pages an edition gateway adds to Settings. They are listed only when one
+ * serves Canvas (`useEditionCapabilities`); API keys are open to everyone.
+ */
+export const EDITION_NAV_ITEMS: EditionNavItem[] = [
+  {
+    icon: <Users className="size-4" strokeWidth={2} aria-hidden />,
+    to: "/settings/members",
+    text: "SETTINGS$NAV_MEMBERS",
+    subtitle: "SETTINGS$PAGE_MEMBERS_SUBLINE",
+    permission: EDITION_PERMISSIONS.MEMBERS_VIEW,
+  },
+  {
+    icon: <KeyRound className="size-4" strokeWidth={2} aria-hidden />,
+    to: "/settings/api-keys",
+    text: "SETTINGS$NAV_API_KEYS",
+    subtitle: "SETTINGS$PAGE_API_KEYS_SUBLINE",
   },
 ];
 
