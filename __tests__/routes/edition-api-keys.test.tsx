@@ -3,7 +3,7 @@ import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { http, HttpResponse } from "msw";
 import { createRoutesStub } from "react-router";
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it } from "vitest";
 import { server } from "#/mocks/node";
 import EditionApiKeysScreen from "#/routes/edition-api-keys";
 import { I18nKey } from "#/i18n/declaration";
@@ -13,12 +13,15 @@ import {
   MOCK_EDITION_CAPABILITIES,
   MOCK_EDITION_ORGS,
   buildMockEditionMe,
+  setMockEditionGatewayFlag,
 } from "#/fixtures/edition";
 
 const V1 = "*/api/edition/v1";
 const RAW_KEY = "ohk_one-time-secret";
 
+/** Plays the edition gateway (its page flag and API) with `keys`. */
 function serveEdition(keys: () => EditionApiKey[]) {
+  setMockEditionGatewayFlag(true);
   server.use(
     http.get(`${V1}/capabilities`, () =>
       HttpResponse.json(MOCK_EDITION_CAPABILITIES),
@@ -55,6 +58,10 @@ async function findRow(text: string) {
 }
 
 describe("API keys page", () => {
+  afterEach(() => {
+    setMockEditionGatewayFlag(false);
+  });
+
   it("creates a key for one organization and shows it only once", async () => {
     // Arrange
     let keys = MOCK_EDITION_API_KEYS;
@@ -159,12 +166,7 @@ describe("API keys page", () => {
   });
 
   it("returns to Settings when Canvas is not served by an edition gateway", async () => {
-    // Arrange
-    server.use(
-      http.get(`${V1}/capabilities`, () =>
-        HttpResponse.html("<!doctype html><title>Canvas</title>"),
-      ),
-    );
+    // Arrange: no gateway injected its flag into the page.
 
     // Act
     renderApiKeysPage();

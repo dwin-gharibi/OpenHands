@@ -5,13 +5,13 @@ import { http, HttpResponse } from "msw";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { server } from "#/mocks/node";
 import { EditionOrgSwitcher } from "#/components/features/edition/edition-org-switcher";
-import { EDITION_QUERY_KEYS } from "#/hooks/query/query-keys";
 import { I18nKey } from "#/i18n/declaration";
 import type { EditionMe } from "#/api/edition/edition.types";
 import {
   MOCK_EDITION_CAPABILITIES,
   MOCK_EDITION_ORGS,
   buildMockEditionMe,
+  setMockEditionGatewayFlag,
 } from "#/fixtures/edition";
 
 const V1 = "*/api/edition/v1";
@@ -26,7 +26,9 @@ function stubLocationAssign() {
   return assign;
 }
 
+/** Plays the edition gateway: its page flag and its API for `me`. */
 function serveEdition(me: EditionMe) {
+  setMockEditionGatewayFlag(true);
   server.use(
     http.get(`${V1}/capabilities`, () =>
       HttpResponse.json(MOCK_EDITION_CAPABILITIES),
@@ -35,11 +37,10 @@ function serveEdition(me: EditionMe) {
   );
 }
 
-function renderSwitcher(
-  queryClient = new QueryClient({
+function renderSwitcher() {
+  const queryClient = new QueryClient({
     defaultOptions: { queries: { retry: false } },
-  }),
-) {
+  });
   return render(
     <QueryClientProvider client={queryClient}>
       <EditionOrgSwitcher />
@@ -49,6 +50,7 @@ function renderSwitcher(
 
 describe("EditionOrgSwitcher", () => {
   afterEach(() => {
+    setMockEditionGatewayFlag(false);
     Object.defineProperty(window, "location", {
       configurable: true,
       value: ORIGINAL_LOCATION,
@@ -124,33 +126,22 @@ describe("EditionOrgSwitcher", () => {
     expect(assign).not.toHaveBeenCalled();
   });
 
-  it("renders nothing and never asks for the person outside an edition", async () => {
-    // Arrange
-    let meRequests = 0;
+  it("renders nothing and sends no request outside an edition", async () => {
+    // Arrange: no gateway injected its flag into the page.
+    let editionRequests = 0;
     server.use(
-      http.get(`${V1}/capabilities`, () =>
-        HttpResponse.json({ detail: "Not Found" }, { status: 404 }),
-      ),
-      http.get(`${V1}/me`, () => {
-        meRequests += 1;
+      http.all(`${V1}/*`, () => {
+        editionRequests += 1;
         return HttpResponse.json(buildMockEditionMe());
       }),
     );
-    const queryClient = new QueryClient({
-      defaultOptions: { queries: { retry: false } },
-    });
 
     // Act
-    const { container } = renderSwitcher(queryClient);
-    await waitFor(() =>
-      expect(
-        queryClient.getQueryState(EDITION_QUERY_KEYS.capabilities)?.status,
-      ).toBe("success"),
-    );
+    const { container } = renderSwitcher();
     await act(async () => {});
 
     // Assert
     expect(container).toBeEmptyDOMElement();
-    expect(meRequests).toBe(0);
+    expect(editionRequests).toBe(0);
   });
 });

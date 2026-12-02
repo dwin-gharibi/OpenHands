@@ -15,17 +15,18 @@ import {
   MOCK_EDITION_MEMBERS,
   MOCK_EDITION_ORGS,
   buildMockEditionMe,
+  setMockEditionGatewayFlag,
 } from "#/fixtures/edition";
 import { randomUUID } from "#/utils/random-uuid";
 
 /**
- * MSW handlers for the edition gateway's admin API.
- *
- * By default the mock answers like a Canvas that no gateway serves (the
- * capabilities probe gets a 404), so mock mode and tests see the normal
- * Canvas. To try the edition screens in `npm run dev:mock`, set this
- * localStorage key to "true" and reload: the mock then plays a gateway where
+ * MSW handlers for the edition gateway's admin API, played as a gateway where
  * you own two organizations. State lives in memory and resets on reload.
+ *
+ * Canvas calls this API only on a page that carries the gateway's flag, so
+ * mock mode and tests see the normal Canvas by default. To try the edition
+ * screens in `npm run dev:mock`, set this localStorage key to "true" and
+ * reload: `applyMockEditionOptIn` then sets the flag the gateway would inject.
  */
 const MOCK_EDITION_ENABLED_STORAGE_KEY = "openhands-mock-edition";
 /** The active org survives the reload that follows a switch. */
@@ -40,6 +41,16 @@ function readStorage(key: string): string | null {
     return globalThis.localStorage?.getItem(key) ?? null;
   } catch {
     return null;
+  }
+}
+
+/**
+ * Mock mode only, before the app renders: when the developer opted in, flag
+ * the page as an edition gateway would.
+ */
+export function applyMockEditionOptIn(): void {
+  if (readStorage(MOCK_EDITION_ENABLED_STORAGE_KEY) === "true") {
+    setMockEditionGatewayFlag(true);
   }
 }
 
@@ -82,9 +93,7 @@ function losesLastOwner(orgMembers: EditionMember[], next: EditionMember) {
 
 export const EDITION_HANDLERS = [
   http.get(`${V1}/capabilities`, () =>
-    readStorage(MOCK_EDITION_ENABLED_STORAGE_KEY) === "true"
-      ? HttpResponse.json(MOCK_EDITION_CAPABILITIES)
-      : detail(404, "Not Found"),
+    HttpResponse.json(MOCK_EDITION_CAPABILITIES),
   ),
 
   http.get(`${V1}/me`, () => {

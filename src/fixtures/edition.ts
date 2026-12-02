@@ -8,6 +8,16 @@ import type {
   EditionPermission,
 } from "#/api/edition/edition.types";
 
+/**
+ * Sets or clears the page flag an edition gateway injects into index.html
+ * (`window.__AGENT_CANVAS_EDITION__ = true`), as the gateway would.
+ */
+export function setMockEditionGatewayFlag(served: boolean): void {
+  const page = window as unknown as Record<string, unknown>;
+  if (served) page.__AGENT_CANVAS_EDITION__ = true;
+  else delete page.__AGENT_CANVAS_EDITION__;
+}
+
 /** What an edition gateway answers at `GET /api/edition/v1/capabilities`. */
 export const MOCK_EDITION_CAPABILITIES: EditionCapabilities = {
   edition: "multi-user",

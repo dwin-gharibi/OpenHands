@@ -25,6 +25,21 @@ export const EDITION_API_PREFIX = "/api/edition/v1";
  */
 const EDITION_REQUESTED_WITH = "openhands-edition";
 
+// Window-global flag the edition gateway injects into index.html; read only by
+// `isServedByEditionGateway()`. The MSW mock and tests set the literal.
+const EDITION_WINDOW_KEY = "__AGENT_CANVAS_EDITION__";
+
+/**
+ * Whether an edition gateway serves this page. Without its injected flag,
+ * Canvas never calls the edition API.
+ */
+export function isServedByEditionGateway(): boolean {
+  return (
+    typeof window !== "undefined" &&
+    (window as unknown as Record<string, unknown>)[EDITION_WINDOW_KEY] === true
+  );
+}
+
 /** A non-2xx answer from the edition API, with the gateway's `detail`. */
 export class EditionApiError extends Error {
   readonly status: number;

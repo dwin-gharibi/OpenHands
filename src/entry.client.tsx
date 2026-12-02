@@ -30,8 +30,11 @@ async function prepareApp() {
   await Promise.all([waitForI18n(), installMarsWebBridge()]);
 
   if (shouldStartMockWorker()) {
-    const { worker } = await import("./mocks/browser");
+    const { worker, applyMockEditionOptIn } = await import("./mocks/browser");
 
+    // The mock edition gateway, when the developer opted in (see
+    // src/mocks/edition-handlers.ts); the real gateway injects this flag.
+    applyMockEditionOptIn();
     await worker.start({
       onUnhandledFrame: "bypass",
     });

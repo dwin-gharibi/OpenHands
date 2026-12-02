@@ -14,8 +14,10 @@ import MainApp, { ErrorBoundary } from "#/routes/root-layout";
 import { ActiveBackendProvider } from "#/contexts/active-backend-context";
 import { I18nKey } from "#/i18n/declaration";
 import { server } from "#/mocks/node";
-import { EDITION_QUERY_KEYS } from "#/hooks/query/query-keys";
-import { MOCK_EDITION_CAPABILITIES } from "#/fixtures/edition";
+import {
+  MOCK_EDITION_CAPABILITIES,
+  setMockEditionGatewayFlag,
+} from "#/fixtures/edition";
 
 const useConfigMock = vi.fn();
 const useSettingsMock = vi.fn();
@@ -178,7 +180,8 @@ const RouterStub = createRoutesStub([
   },
 ]);
 
-function renderMainApp(path = "/", queryClient = new QueryClient()) {
+function renderMainApp(path = "/") {
+  const queryClient = new QueryClient();
   return render(
     <QueryClientProvider client={queryClient}>
       <ActiveBackendProvider>
@@ -595,8 +598,11 @@ describe("root layout", () => {
 
   describe("signed-in session on an edition gateway", () => {
     const ORIGINAL_LOCATION = window.location;
-    const unauthorized = () =>
-      HttpResponse.json({ detail: "Not authenticated" }, { status: 401 });
+    const sessionRequired = () =>
+      HttpResponse.json(
+        { detail: "Not authenticated" },
+        { status: 401, headers: { "X-Edition-Auth": "login" } },
+      );
 
     function stubLocationAssign() {
       const assign = vi.fn();
@@ -608,6 +614,7 @@ describe("root layout", () => {
     }
 
     afterEach(() => {
+      setMockEditionGatewayFlag(false);
       Object.defineProperty(window, "location", {
         configurable: true,
         value: ORIGINAL_LOCATION,
@@ -617,11 +624,12 @@ describe("root layout", () => {
     it("sends the browser to sign in when the gateway ends the session", async () => {
       // Arrange
       const assign = stubLocationAssign();
+      setMockEditionGatewayFlag(true);
       server.use(
         http.get("*/api/edition/v1/capabilities", () =>
           HttpResponse.json(MOCK_EDITION_CAPABILITIES),
         ),
-        http.get("*/api/edition/v1/me", unauthorized),
+        http.get("*/api/edition/v1/me", sessionRequired),
       );
 
       // Act
@@ -636,22 +644,18 @@ describe("root layout", () => {
       });
     });
 
-    it("leaves a Canvas that no gateway serves alone on a 401", async () => {
-      // Arrange
+    it("leaves a Canvas that no gateway serves alone, without probing for one", async () => {
+      // Arrange: no gateway injected its flag into the page.
       const assign = stubLocationAssign();
+      let probes = 0;
       server.use(
-        http.get("*/api/edition/v1/capabilities", () =>
-          HttpResponse.json({ detail: "Not Found" }, { status: 404 }),
-        ),
-        http.get("*/api/settings", unauthorized),
+        http.get("*/api/edition/v1/capabilities", () => {
+          probes += 1;
+          return HttpResponse.json(MOCK_EDITION_CAPABILITIES);
+        }),
+        http.get("*/api/settings", sessionRequired),
       );
-      const queryClient = new QueryClient();
-      renderMainApp("/", queryClient);
-      await waitFor(() =>
-        expect(
-          queryClient.getQueryState(EDITION_QUERY_KEYS.capabilities)?.status,
-        ).toBe("success"),
-      );
+      renderMainApp();
       await act(async () => {});
 
       // Act
@@ -659,6 +663,7 @@ describe("root layout", () => {
 
       // Assert
       expect(assign).not.toHaveBeenCalled();
+      expect(probes).toBe(0);
     });
   });
 });

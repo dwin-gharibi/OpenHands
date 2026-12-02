@@ -1,5 +1,5 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { renderHook, waitFor } from "@testing-library/react";
+import { act, renderHook, waitFor } from "@testing-library/react";
 import { http, HttpResponse } from "msw";
 import { type PropsWithChildren, useState } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -8,13 +8,13 @@ import {
   SettingsNavRenderedItem,
   useSettingsNavItems,
 } from "#/hooks/use-settings-nav-items";
-import { useEditionCapabilities } from "#/hooks/query/use-edition-capabilities";
 import { useEditionMe } from "#/hooks/query/use-edition-me";
 import { WebClientConfig } from "#/api/option-service/option.types";
 import { server } from "#/mocks/node";
 import {
   MOCK_EDITION_CAPABILITIES,
   buildMockEditionMe,
+  setMockEditionGatewayFlag,
 } from "#/fixtures/edition";
 
 const useConfigMock = vi.fn();
@@ -265,30 +265,25 @@ describe("useSettingsNavItems", () => {
       useConfigMock.mockReturnValue({ data: createConfig() });
     });
 
+    afterEach(() => {
+      setMockEditionGatewayFlag(false);
+    });
+
     it("adds nothing when Canvas is not served by an edition gateway", async () => {
-      // Arrange
+      // Arrange: a cloud backend, and no gateway flag in the page.
       useActiveBackendMock.mockReturnValue({
         backend: { kind: "cloud" },
         orgId: "org-123",
       });
-      server.use(
-        http.get(CAPABILITIES_URL, () =>
-          HttpResponse.json({ detail: "Not Found" }, { status: 404 }),
-        ),
-      );
 
       // Act
-      const { result } = renderHook(
-        () => ({
-          items: useSettingsNavItems(),
-          edition: useEditionCapabilities(),
-        }),
-        { wrapper: QueryWrapper },
-      );
-      await waitFor(() => expect(result.current.edition.isFetched).toBe(true));
+      const { result } = renderHook(() => useSettingsNavItems(), {
+        wrapper: QueryWrapper,
+      });
+      await act(async () => {});
 
       // Assert: exactly the Canvas navigation of a cloud backend.
-      expect(result.current.items).toEqual(
+      expect(result.current).toEqual(
         OSS_NAV_ITEMS.filter(
           (item) => item.to !== "/settings/experimental",
         ).map((item) => ({ type: "item", item })),
@@ -297,6 +292,7 @@ describe("useSettingsNavItems", () => {
 
     it("lists Members and API keys for a person who can view members", async () => {
       // Arrange
+      setMockEditionGatewayFlag(true);
       server.use(
         http.get(CAPABILITIES_URL, () =>
           HttpResponse.json(MOCK_EDITION_CAPABILITIES),
@@ -322,6 +318,7 @@ describe("useSettingsNavItems", () => {
 
     it("lists only API keys for a person outside any organization", async () => {
       // Arrange
+      setMockEditionGatewayFlag(true);
       server.use(
         http.get(CAPABILITIES_URL, () =>
           HttpResponse.json(MOCK_EDITION_CAPABILITIES),

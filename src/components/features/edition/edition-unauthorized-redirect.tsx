@@ -4,35 +4,36 @@ import { useEffect } from "react";
 const EDITION_LOGIN_PATH = "/login";
 const EDITION_LOGIN_RETURN_PARAM = "returnTo";
 
-/** Paths the gateway authenticates: its own API and the workspace's. */
-const GATEWAY_API_PATH_PREFIX = "/api/";
-const GATEWAY_WORKSPACE_ROOT_PATHS = new Set([
-  "/server_info",
-  "/alive",
-  "/health",
-  "/ready",
-]);
+/**
+ * The gateway marks its own "sign in first" 401s with this header and value.
+ * A 401 it relays from a workspace never carries it.
+ */
+const EDITION_AUTH_HEADER = "X-Edition-Auth";
+const EDITION_AUTH_LOGIN = "login";
 
-function requestUrl(input: RequestInfo | URL): URL | null {
+function isSameOrigin(input: RequestInfo | URL): boolean {
   let href: string;
   if (typeof input === "string") href = input;
   else if (input instanceof URL) href = input.href;
   else href = input.url;
   try {
-    return new URL(href, window.location.href);
+    return (
+      new URL(href, window.location.href).origin === window.location.origin
+    );
   } catch {
-    return null;
+    return false;
   }
 }
 
-/** A request to the edition API or the person's workspace, on this origin. */
-function isGatewayRequest(input: RequestInfo | URL): boolean {
-  const url = requestUrl(input);
+/** The gateway itself refused the call because the session is gone. */
+function isGatewaySessionRequired(
+  input: RequestInfo | URL,
+  response: Response,
+): boolean {
   return (
-    url !== null &&
-    url.origin === window.location.origin &&
-    (url.pathname.startsWith(GATEWAY_API_PATH_PREFIX) ||
-      GATEWAY_WORKSPACE_ROOT_PATHS.has(url.pathname))
+    response.status === 401 &&
+    response.headers.get(EDITION_AUTH_HEADER) === EDITION_AUTH_LOGIN &&
+    isSameOrigin(input)
   );
 }
 
@@ -47,9 +48,11 @@ function buildEditionLoginUrl(): string {
 
 /**
  * Sends the browser to the gateway's sign-in page, and back here afterwards,
- * when the edition API or the person's workspace answers 401: the session
- * expired or was revoked. Mount it only when an edition gateway serves
- * Canvas; elsewhere a 401 means something else and is handled as today.
+ * when the gateway answers a call with its own session-required 401 (marked
+ * `X-Edition-Auth: login`): the session expired or was revoked. A 401 relayed
+ * from a workspace is left to the code that made the call, and nothing
+ * redirects while the browser is already on the sign-in page. Mount it only
+ * when an edition gateway serves Canvas.
  *
  * Canvas reaches the workspace through the typed Agent Server client, which
  * makes its own `fetch` calls, so this observes the answers there. It leaves
@@ -61,7 +64,11 @@ export function EditionUnauthorizedRedirect() {
     let redirected = false;
     const observedFetch: typeof globalThis.fetch = async (input, init) => {
       const response = await originalFetch.call(globalThis, input, init);
-      if (!redirected && response.status === 401 && isGatewayRequest(input)) {
+      if (
+        !redirected &&
+        isGatewaySessionRequired(input, response) &&
+        window.location.pathname !== EDITION_LOGIN_PATH
+      ) {
         redirected = true;
         window.location.assign(buildEditionLoginUrl());
       }

@@ -3,7 +3,7 @@ import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { http, HttpResponse } from "msw";
 import { createRoutesStub } from "react-router";
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it } from "vitest";
 import { server } from "#/mocks/node";
 import EditionMembersScreen from "#/routes/edition-members";
 import { I18nKey } from "#/i18n/declaration";
@@ -17,13 +17,17 @@ import {
   MOCK_EDITION_INVITATIONS,
   MOCK_EDITION_MEMBERS,
   buildMockEditionMe,
+  setMockEditionGatewayFlag,
 } from "#/fixtures/edition";
 
 const V1 = "*/api/edition/v1";
 const [OWNER, ADMIN, MEMBER] = MOCK_EDITION_MEMBERS;
 const INVITE_URL = "https://openhands.example.com/invite/one-time-token";
 
-/** Serves an edition whose active org lists `members`, seen by `viewer`. */
+/**
+ * Plays the edition gateway (its page flag and API) for an active org that
+ * lists `members`, seen by `viewer`.
+ */
 function serveEdition({
   viewer,
   role = viewer.role,
@@ -35,6 +39,7 @@ function serveEdition({
   members?: EditionMember[];
   invitations?: EditionInvitation[];
 }) {
+  setMockEditionGatewayFlag(true);
   server.use(
     http.get(`${V1}/capabilities`, () =>
       HttpResponse.json(MOCK_EDITION_CAPABILITIES),
@@ -92,6 +97,10 @@ function storedEverywhere(queryClient: QueryClient) {
 }
 
 describe("Members page", () => {
+  afterEach(() => {
+    setMockEditionGatewayFlag(false);
+  });
+
   it("lists the organization's members and gives a plain member no controls", async () => {
     // Arrange
     let invitationRequests = 0;
@@ -442,12 +451,7 @@ describe("Members page", () => {
   });
 
   it("returns to Settings when Canvas is not served by an edition gateway", async () => {
-    // Arrange
-    server.use(
-      http.get(`${V1}/capabilities`, () =>
-        HttpResponse.json({ detail: "Not Found" }, { status: 404 }),
-      ),
-    );
+    // Arrange: no gateway injected its flag into the page.
 
     // Act
     renderMembersPage();
