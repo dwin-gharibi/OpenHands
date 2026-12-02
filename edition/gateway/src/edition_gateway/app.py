@@ -6,17 +6,24 @@ from contextlib import AbstractAsyncContextManager, asynccontextmanager
 import httpx
 from fastapi import FastAPI
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from .api import api_keys as api_keys_api
 from .api import audit as audit_api
 from .api import auth as auth_api
+from .api import internal as internal_api
 from .api import me as me_api
 from .api import orgs as orgs_api
+from .api import workspace as workspace_api
 from .bootstrap import bootstrap
 from .db.migrate import run_migrations_async
 from .db.session import create_engine, create_sessionmaker, session_scope
+from .proxy import routes as proxy_routes
+from .proxy import rules as proxy_rules
+from .proxy.http_proxy import WorkspaceProxy
 from .security.crypto import Crypto
 from .settings import EditionSettings, get_settings
+from .web import canvas as web_canvas
 from .web import pages as web_pages
 from .workspaces import idle
 from .workspaces.docker_driver import DockerWorkspaceDriver
@@ -35,7 +42,8 @@ class GatewayState:
 
     ``workspaces`` manages per-person workspaces. Its driver defaults to Docker (the client is
     created on first use); tests inject a fake driver and an HTTP transport for the workspace
-    ingress.
+    ingress. ``proxy`` forwards each person's traffic to their own workspace, over that same
+    transport.
     """
 
     def __init__(
@@ -59,6 +67,7 @@ class GatewayState:
             self.crypto,
             transport=ingress_transport,
         )
+        self.proxy = WorkspaceProxy(self.workspaces, transport=ingress_transport)
         self.idle_interval_s = idle_interval_s
         self._idle_task: asyncio.Task | None = None
         self._users = 0
@@ -89,6 +98,7 @@ class GatewayState:
             self._idle_task.cancel()
             await asyncio.gather(self._idle_task, return_exceptions=True)
             self._idle_task = None
+        await self.proxy.aclose()
         await self.workspaces.aclose()
         if self.engine is not None:
             await self.engine.dispose()
@@ -111,6 +121,32 @@ class GatewayState:
         """Someone may have lost access in the org: stop their workspaces (rows and volumes
         stay, so restoring access restores the workspace)."""
         await self.workspaces.stop_revoked(org_id)
+
+
+class MarkSignInRequired:
+    """Marks every 401 the public app produces itself with ``X-Edition-Auth: login``: Canvas
+    answers those by sending the browser to the sign-in page. A 401 the proxy relays from a
+    workspace is flagged in the request scope and passes unmarked."""
+
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        async def send_marked(message: Message) -> None:
+            if (
+                message["type"] == "http.response.start"
+                and message["status"] == 401
+                and not scope.get(proxy_rules.RELAYED_SCOPE_KEY)
+            ):
+                mark = (proxy_rules.LOGIN_HEADER.lower().encode(), proxy_rules.LOGIN_VALUE.encode())
+                message = {**message, "headers": [*message.get("headers", []), mark]}
+            await send(message)
+
+        await self.app(scope, receive, send_marked)
 
 
 def _create_app(
@@ -139,10 +175,17 @@ def _create_app(
         return {"ok": True, "listener": listener}
 
     if listener == "public":
+        app.add_middleware(MarkSignInRequired)
         app.include_router(web_pages.router)
         app.include_router(auth_api.router)
-        for module in (me_api, orgs_api, api_keys_api, audit_api):
+        for module in (me_api, orgs_api, api_keys_api, audit_api, workspace_api):
             app.include_router(module.router)
+        # After the gateway's own routes: these reach the caller's workspace.
+        app.include_router(proxy_routes.router)
+        # Whatever no route matches is Canvas: its build's files, or a page load.
+        app.router.default = web_canvas.serve
+    else:
+        app.include_router(internal_api.router)
 
     return app
 

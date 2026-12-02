@@ -6,6 +6,11 @@ from .app import GatewayState, create_internal_app, create_public_app
 from .db.migrate import run_migrations_async
 from .settings import EditionSettings, get_settings
 
+# uvicorn would otherwise take a 127.0.0.1 peer's X-Forwarded-For and -Proto as the client's
+# address and scheme. The gateway trusts no forwarding headers: the proxy rebuilds them from the
+# connection itself (a trusted-proxy setting comes with Phase 9).
+SERVER_OPTIONS = {"proxy_headers": False}
+
 
 async def serve(settings: EditionSettings) -> None:
     # Migrate once here, before either listener starts; the shared state is marked
@@ -17,6 +22,7 @@ async def serve(settings: EditionSettings) -> None:
             create_public_app(settings, state),
             host=settings.listen_host,
             port=settings.public_port,
+            **SERVER_OPTIONS,
         )
     )
     internal = uvicorn.Server(
@@ -24,6 +30,7 @@ async def serve(settings: EditionSettings) -> None:
             create_internal_app(settings, state),
             host=settings.listen_host,
             port=settings.internal_port,
+            **SERVER_OPTIONS,
         )
     )
     await asyncio.gather(public.serve(), internal.serve())

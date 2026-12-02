@@ -1,0 +1,79 @@
+{% extends "base.html" %}
+{% block title %}Starting your workspace - OpenHands{% endblock %}
+{% block body %}
+<div data-testid="edition-starting">
+<h1>Starting your workspace</h1>
+<p id="starting-state" role="status" aria-live="polite">{% if error %}Your workspace could not be started.{% else %}This can take a minute the first time.{% endif %}</p>
+<p id="starting-error" class="error"{% if not error %} hidden{% endif %}>{{ error or "" }}</p>
+<button id="starting-retry" type="button"{% if not error %} hidden{% endif %}>Try again</button>
+<p class="muted"><a href="/logout">Sign out</a></p>
+</div>
+<script nonce="{{ nonce }}">
+(function () {
+  var statusUrl = {{ status_url|tojson }};
+  var startUrl = {{ start_url|tojson }};
+  var state = document.getElementById("starting-state");
+  var error = document.getElementById("starting-error");
+  var retry = document.getElementById("starting-retry");
+  var timer = null;
+
+  function signIn() {
+    var here = window.location.pathname + window.location.search + window.location.hash;
+    window.location.assign("/login?returnTo=" + encodeURIComponent(here));
+  }
+  function showError(message) {
+    state.textContent = "Your workspace could not be started.";
+    error.textContent = message || "Something went wrong.";
+    error.hidden = false;
+    retry.hidden = false;
+  }
+  function showStarting() {
+    state.textContent = "Starting your workspace…";
+    error.hidden = true;
+    retry.hidden = true;
+  }
+  function start() {
+    return fetch(startUrl, {
+      method: "POST",
+      credentials: "same-origin",
+      headers: { "X-Requested-With": "openhands-edition" },
+    });
+  }
+  function schedule() {
+    if (timer === null) timer = window.setTimeout(poll, 2000);
+  }
+  function poll() {
+    timer = null;
+    fetch(statusUrl, { credentials: "same-origin", cache: "no-store" })
+      .then(function (response) {
+        if (response.status === 401) {
+          signIn();
+          return "signed-out";
+        }
+        return response.ok ? response.json() : null;
+      })
+      .then(function (body) {
+        if (body === "signed-out") return;
+        if (body && body.status === "running") {
+          window.location.reload();
+          return;
+        }
+        if (body && body.status === "error") {
+          showError(body.error);  // wait for "Try again"
+          return;
+        }
+        if (body) showStarting();
+        if (body && body.status === "stopped") start();
+        schedule();
+      })
+      .catch(schedule);
+  }
+
+  retry.addEventListener("click", function () {
+    showStarting();
+    start().then(schedule, schedule);
+  });
+  schedule();
+}());
+</script>
+{% endblock %}
