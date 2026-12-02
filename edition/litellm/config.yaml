@@ -1,0 +1,9 @@
+# Edition LiteLLM Proxy config. Models live in the database (STORE_MODEL_IN_DB=True),
+# so no model_list here. Secrets come from the environment, never from this file.
+litellm_settings:
+  key_generation_settings:
+    # Only a proxy admin (the edition gateway, holding the master key) may mint keys.
+    personal_key_generation:
+      allowed_user_roles: ["proxy_admin"]
+    team_key_generation:
+      allowed_team_member_roles: ["proxy_admin"]
