@@ -302,6 +302,18 @@ group "eng-leads"    → teams ["Platform"] as team_admin
 
 ## 9. LLM gateway, OpenRouter, budgets
 
+> **Amendment, 2026-12-02 (user direction: "the internal gateway should be litellm").**
+> The LLM gateway is the **LiteLLM Proxy**, built by us from the MIT `litellm[proxy]==1.108.3` package with the proprietary `litellm-enterprise` package removed, and run as an internal service.
+> - **What LiteLLM does:** it holds provider keys (encrypted with its salt key), routes, tracks spend, and enforces budgets before each call.
+> - **What the edition gateway does:** it keeps a thin internal `/llm` reverse proxy for path and body allow-lists, model-info scrubbing and immediate access cut-off. It also syncs orgs → LiteLLM teams, org models → `<org id>/<alias>` deployments, people → LiteLLM users, and workspaces → `llm_api` keys.
+> - **Licensing:** LiteLLM Organizations are an enterprise feature and are never used.
+> - **Phase 4 budget mapping** (open-source features only):
+>   - org = team `max_budget`;
+>   - person-in-org = team-member `max_budget_in_team`, or a key budget;
+>   - billing-team budgets = to be decided in Phase 4 (custom pre-call hook or a user-level budget with `apply_user_budget_to_team_keys`).
+> - Evidence: `edition/docs/research/litellm-proxy-1.108.md`.
+> - Where this section describes a gateway-native `litellm` call path, ledger or price overrides, the LiteLLM Proxy now provides that function.
+
 **Provider connections** are per org:
 
 - provider (`openrouter`, `openai`, `anthropic`, `azure`, `bedrock`, any litellm

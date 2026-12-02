@@ -66,7 +66,7 @@
 
 ## Review Focus
 
-1. **Org key exfiltration through the request body.** An LLM request carrying `base_url`, `api_base`, `api_key`, `extra_headers` or `litellm_*` must not change where the org key is sent. Test: `test_body_cannot_redirect_upstream` (Task 8).
+1. **Org key exfiltration through the request body.** An LLM request carrying `base_url`, `api_base`, `api_key`, `extra_headers` or `litellm_*` must not change where the org key is sent. Test: `test_body_cannot_redirect_upstream` (Task 8b).
 2. **Person B opening a WebSocket for A's conversation id.** It reaches only B's workspace. Test: `test_ws_routes_only_to_callers_workspace` (Task 9).
 3. **Two concurrent starts of one workspace,** including a Docker name conflict. One container results. Test: `test_concurrent_ensure_running_single_container` (Task 7).
 4. **The container removed out of band.** It is recreated, and chats and project files survive. Test: `test_missing_container_recreated_from_volumes` (Task 7, real Docker).
@@ -463,51 +463,117 @@ Every state change writes an audit event.
 - [ ] **Step 4: Run** `uv run pytest -q` and `uv run pytest -q -m docker tests/integration`. Expect PASS.
 - [ ] **Step 5: Commit** with `feat(edition): per-person workspaces with stable keys and idle stop`.
 
-### Task 8: LLM gateway (internal listener)
+### Task 8a: LiteLLM Proxy image (MIT only) and its smoke test
+
+> Plan amendment, 2026-12-02. The user directed: "the internal gateway should be litellm". The internal LLM gateway is therefore the **LiteLLM Proxy**, using open-source features only. The facts behind this task, with evidence, are in `edition/docs/research/litellm-proxy-1.108.md`.
 
 **Files:**
-- Create: `llm/{gateway,allowlist}.py`
-- Modify: `app.py` (mount on the internal app only)
-- Test: `tests/test_llm_gateway.py`, `tests/servers.py` (a real-port fake OpenAI upstream on uvicorn)
+- Create:
+  - `edition/litellm/Dockerfile`
+  - `edition/litellm/constraints.txt` (fully pinned, every version ≥ 7 days old)
+  - `edition/litellm/config.yaml`
+  - `edition/litellm/README.md`
+- Test: `edition/gateway/tests/integration/test_litellm_image.py` (`@pytest.mark.docker`)
 
 **Interfaces:**
-- **Routes** on the internal app only. All need `Authorization: Bearer <workspace LLM key>`, which is resolved with `workspace_for_llm_key`; otherwise 401 in OpenAI error shape.
-  - `POST /llm/v1/chat/completions` and `POST /llm/chat/completions`
-  - `POST /llm/v1/responses` and `POST /llm/responses`
-  - `GET /llm/v1/model/info`
-- **Allow-lists** (`allowlist.py`): only these body fields are forwarded.
+- **Image** `edition-litellm:1.108.3`, built from `public.ecr.aws/docker/library/python:3.13-slim`.
+  - It installs `litellm[proxy]==1.108.3` under `constraints.txt`, then **removes `litellm-enterprise`**.
+  - The image contains no `litellm_enterprise` package and no `enterprise/` directory. Every installed distribution has an OSI license, which the README lists.
+  - Prisma engines are fetched at build time only.
+  - It runs as a non-root user and starts `litellm --config /app/config.yaml --port 4000`.
+- **Environment:**
+  - Required: `DATABASE_URL`, `LITELLM_MASTER_KEY`, `LITELLM_SALT_KEY` (never changes after first start).
+  - Set: `STORE_MODEL_IN_DB=True`, `LITELLM_LOCAL_MODEL_COST_MAP=True`, `LITELLM_TELEMETRY_DISABLED=true`.
+  - The admin UI is disabled.
+- **`config.yaml` `general_settings`:**
+  - `key_generation_settings.personal_key_generation.allowed_user_roles: ["proxy_admin"]`
+  - team key generation is likewise limited to `proxy_admin`
+  - no models in the file; models live in the DB.
 
-| Endpoint | Fields |
-|---|---|
-| Chat completions | `messages, tools, tool_choice, temperature, top_p, max_tokens, max_completion_tokens, stop, seed, stream, stream_options, response_format, reasoning_effort, thinking, parallel_tool_calls, user, n, presence_penalty, frequency_penalty, logprobs, top_logprobs, prompt_cache_key, prompt_cache_retention, metadata` |
-| Responses | `input, instructions, tools, tool_choice, temperature, top_p, max_output_tokens, stream, reasoning, include, store, parallel_tool_calls, metadata, text, truncation, prompt_cache_key` |
-
-  Anything else is dropped, including `model`, `api_key`, `api_base`, `base_url`, `custom_llm_provider`, `extra_headers`, `extra_body`, `model_list`, `api_version`, `litellm_*` and `mock_*`.
-- **Model resolution:**
-  - The alias `default` maps to the `org_llm_settings` of the workspace's org.
-  - The upstream call is `litellm.acompletion(model=f"{provider}/{model}" unless model already has a provider prefix, api_key=<decrypted>, api_base=<base_url or None>, **allowed)`.
-  - Streams force `stream_options={"include_usage": True}`.
-- **Streaming:**
-  - SSE `data: <chunk.model_dump_json(exclude_none=True)>\n\n` and finally `data: [DONE]\n\n`.
-  - The final usage chunk gets `usage.cost` when the cost is known.
-- **Cost:** `litellm.completion_cost` wrapped in try/except, falling back to `None`. Non-stream responses also carry the header `x-litellm-response-cost` when known.
-- **Errors:**
-  - Not configured: 503 `{"error":{"message":"No LLM configured for this organization","type":"configuration_error","code":"no_llm"}}`.
-  - Upstream errors map to the same HTTP status in OpenAI error shape.
-
-- [ ] **Step 1: Write failing tests** against the real-port fake upstream:
-  - `test_rejects_missing_or_bad_key_401`
-  - `test_passthrough_uses_org_key_never_workspace_key`
-  - `test_body_cannot_redirect_upstream`: a body with `base_url=http://evil`, `api_key`, `extra_headers` or `litellm_params` still hits the fake upstream with the org key, and the evil server gets no request.
-  - `test_streaming_has_usage_chunk_cost_and_done`
-  - `test_responses_passthrough`
-  - `test_model_info_shape`
-  - `test_no_llm_configured_503`
-  - `test_llm_not_on_public_app`
+- [ ] **Step 1: Write failing docker tests.** Postgres runs on an internal Docker network with no internet.
+  - `test_image_has_no_enterprise_code`
+  - `test_starts_and_migrates_offline_within_60s`
+  - `test_llm_api_key_cannot_call_management_routes`: a `key_type="llm_api"` key gets 401 or 403 on `/key/generate`, `/key/update`, `/user/new`, `/team/new`, `/model/new` and `/spend/logs`.
+  - `test_chat_and_stream_reach_fake_upstream_with_org_key`: a fake OpenAI upstream on the host, reached via `host-gateway`.
+  - `test_client_api_base_rejected`
+  - `test_budget_exceeded_shape`: record the actual status and body for Phase 4.
 - [ ] **Step 2: Run them.** Expect FAIL.
 - [ ] **Step 3: Implement.**
-- [ ] **Step 4: Run them.** Expect PASS.
-- [ ] **Step 5: Commit** with `feat(edition): internal LLM gateway with request allow-list`.
+- [ ] **Step 4: Run** `uv run pytest -q -m docker tests/integration/test_litellm_image.py`. Expect PASS.
+- [ ] **Step 5: Commit** with `feat(edition): MIT-only LiteLLM Proxy image`.
+
+### Task 8b: Gateway ↔ LiteLLM sync and the internal `/llm` proxy
+
+**Files:**
+- Create: `llm/{litellm_admin,sync,proxy,allowlist}.py`
+- Modify:
+  - `app.py`: mount `/llm` on the internal app only, wire the sync hooks, run a startup reconcile;
+  - `settings.py`: `litellm_url`, `litellm_master_key`;
+  - `api/audit.py` (the llm-default route) and `api/orgs.py` (org create and delete);
+  - `workspaces/{keys,manager,llm_setup}.py`.
+- Test:
+  - `tests/test_llm_sync.py`
+  - `tests/test_llm_proxy.py`
+  - `tests/servers.py`: a real-port fake LiteLLM serving the admin and LLM routes, recording requests.
+  - `tests/integration/test_litellm_e2e.py` (`@pytest.mark.docker`, using the Task 8a image).
+
+**Interfaces:**
+- **Entity mapping** (open-source features only; LiteLLM Organizations are enterprise and never used):
+
+| Edition | LiteLLM | Notes |
+|---|---|---|
+| org | team (`team_id = <org id>`) | Created on org create and at bootstrap; deleted on org delete. |
+| org LLM default | model `model_name = "<org id>/default"` | One fixed name per org. Changing the default replaces the deployment behind that name, so the workspace profile never has to change. The org's provider key goes into the deployment's `litellm_params.api_key`, encrypted by LiteLLM. |
+| person | user (`user_id = <user id>`), role `internal_user_viewer` | — |
+| workspace | key | Details below. |
+
+- **Model deployment:**
+  - `litellm_params.model` is `f"{provider}/{model}"` unless the model already starts with `f"{provider}/"`. OpenRouter ids contain a slash, so `openrouter` + `anthropic/claude-sonnet-4.5` becomes `openrouter/anthropic/claude-sonnet-4.5`.
+  - Set `api_base` whenever the org gives a base URL.
+  - Set `model_info` (`max_input_tokens`, `max_output_tokens`, `supports_function_calling`, `supported_endpoints`) from the litellm price map when it knows the model, else conservative defaults. The 1.108.3 map has no `openrouter/*` entries.
+- **Workspace key:**
+  - `key_type="llm_api"`, `team_id=<org id>`, `user_id=<user id>`, `models=["<org id>/default"]`.
+  - `metadata={workspace_id, org_id, user_id, edition_instance}`.
+  - `key_alias="ws-<workspace id>"`.
+  - Key value: the workspace's stable LLM key if `/key/generate` accepts a caller-supplied key. Otherwise store LiteLLM's key as the workspace LLM key, encrypted.
+  - Rotation: **a workspace reset no longer rotates the LLM key**, because rotating it would reset per-key spend. Only the session key and webhook token rotate.
+- **Access changes** (`on_access_changed`, after commit): block the keys of revoked memberships via `/key/block`, and unblock them on restore. Org delete removes the team, the model and all keys.
+- **Startup reconcile:** idempotently ensure every org team, org model and workspace key exists. A fresh LiteLLM database is rebuilt from gateway state.
+- **`/llm` proxy** (internal app only): a thin streaming reverse proxy to `litellm_url`.
+  - **Paths:** `/llm/v1/chat/completions`, `/llm/chat/completions`, `/llm/v1/responses`, `/llm/responses`, `/llm/v1/model/info`, `/llm/model/info`. Anything else is 404.
+  - **Auth:**
+    - Bearer workspace LLM key → `workspace_for_llm_key`, else 401 in OpenAI error shape.
+    - `can_use` false → 403 `access_revoked`.
+    - Then `touch`, and forward the same bearer.
+  - **Body:** the Task 8 allow-lists below, plus `model`. Everything else is dropped before LiteLLM sees it, including `api_key`, `api_base`, `base_url`, `custom_llm_provider`, `extra_headers`, `extra_body`, `litellm_*` and `mock_*`.
+    - Chat: `model, messages, tools, tool_choice, temperature, top_p, max_tokens, max_completion_tokens, stop, seed, stream, stream_options, response_format, reasoning_effort, thinking, parallel_tool_calls, user, n, presence_penalty, frequency_penalty, logprobs, top_logprobs, prompt_cache_key, prompt_cache_retention, metadata`
+    - Responses: `model, input, instructions, tools, tool_choice, temperature, top_p, max_output_tokens, stream, reasoning, include, store, parallel_tool_calls, metadata, text, truncation, prompt_cache_key`
+  - **Model info:** `/v1/model/info` responses keep only `model_name`, `litellm_params.model` and `model_info`. `api_base` and every other `litellm_params` field are removed.
+  - **Unknown model:** a model that is not configured for the org yields 503 `{"error":{"message":"No LLM configured for this organization","type":"configuration_error","code":"no_llm"}}`.
+  - **Pass-through:** LiteLLM's budget errors pass through unchanged; Phase 4 decides their presentation. SSE streams pass through chunk by chunk.
+  - **Locking:** handlers never take the per-workspace lock.
+- **`llm_setup`:** the profile model becomes `litellm_proxy/<org id>/default`; base_url and key are unchanged.
+
+- [ ] **Step 1: Write failing tests:**
+  - `test_org_create_and_delete_sync_team_model_keys`
+  - `test_llm_default_push_provider_prefix_openrouter`
+  - `test_workspace_key_is_llm_api_and_model_restricted`
+  - `test_access_revocation_blocks_key_and_restore_unblocks`
+  - `test_startup_reconcile_rebuilds_litellm_state`
+  - `test_reset_keeps_llm_key`
+  - `test_rejects_missing_or_bad_key_401`
+  - `test_revoked_access_403`
+  - `test_path_allowlist_404`
+  - `test_body_cannot_redirect_upstream`: `api_base`, `base_url`, `api_key`, `extra_headers`, `custom_llm_provider` and `litellm_params` never reach LiteLLM.
+  - `test_model_info_scrubbed`
+  - `test_streaming_passthrough_incremental`
+  - `test_no_llm_configured_503`
+  - `test_llm_not_on_public_app`
+  - docker: `test_workspace_key_chat_through_gateway_and_litellm_to_fake_upstream`
+- [ ] **Step 2: Run them.** Expect FAIL.
+- [ ] **Step 3: Implement.**
+- [ ] **Step 4: Run** `uv run pytest -q` and the docker tests. Expect PASS.
+- [ ] **Step 5: Commit** with `feat(edition): LiteLLM Proxy as the internal LLM gateway`.
 
 ### Task 9: Proxy, Canvas serving, workspace status, internal webhooks
 
