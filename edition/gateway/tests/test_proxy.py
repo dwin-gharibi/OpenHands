@@ -202,10 +202,13 @@ async def until(condition, timeout_s: float = 5.0) -> None:
     raise AssertionError("condition not met in time")
 
 
-async def status_until(http, person: Person, wanted: str, timeout_s: float = 5.0) -> dict:
+async def status_until(
+    http, person: Person, wanted: str, timeout_s: float = 5.0, *, clear: bool = False
+) -> dict:
+    """The status once it is ``wanted`` (and, with ``clear``, reports no error)."""
     for _ in range(int(timeout_s / 0.02)):
         body = (await http.get(f"{V1}/workspace/status", headers=person.cookie)).json()
-        if body["status"] == wanted:
+        if body["status"] == wanted and not (clear and body["error"]):
             return body
         await asyncio.sleep(0.02)
     raise AssertionError(f"the workspace never became {wanted}")
@@ -445,6 +448,53 @@ async def test_workspace_files_sandboxed(http, gateway, people, origin, ingress_
     assert stolen.status_code == 403
 
 
+async def test_workspace_pdfs_previewable_html_sandboxed(http, gateway, people):
+    await running(gateway, people.alice, people.org)
+    files = f"/api/conversations/{uuid.uuid4()}/workspace"
+
+    pdf = await http.get(f"{files}/report.pdf", headers=people.alice.cookie)
+    html = await http.get(f"{files}/index.html", headers=people.alice.cookie)
+    pdf_or_html = await http.get(
+        f"{files}/report.pdf", params={"also": "text/html"}, headers=people.alice.cookie
+    )
+    pdf_elsewhere = await http.get(
+        "/api/respond", params={"type": "application/pdf"}, headers=people.alice.cookie
+    )
+
+    # Canvas previews PDFs in the browser's own viewer; nosniff keeps them PDFs.
+    assert (pdf.status_code, pdf.headers["content-type"]) == (200, "application/pdf")
+    assert "content-security-policy" not in pdf.headers
+    assert pdf.headers["x-content-type-options"] == "nosniff"
+    for page in (html, pdf_or_html, pdf_elsewhere):
+        assert page.headers.get_list("content-security-policy") == ["sandbox"]
+
+
+@EDITOR_ON
+async def test_relayed_answers_never_set_browser_state(http, gateway, people):
+    await running(gateway, people.alice, people.org)
+    set_by_upstream = {
+        "Clear-Site-Data": '"*"',
+        "Strict-Transport-Security": "max-age=31536000; includeSubDomains",
+        "Refresh": "0; url=http://evil.example/",
+        "Link": "<http://evil.example/x.js>; rel=preload; as=script",
+        "Alt-Svc": 'h3=":443"',
+        "NEL": '{"report_to": "x", "max_age": 86400}',
+        "Report-To": '{"group": "x", "max_age": 86400}',
+        "Reporting-Endpoints": 'x="http://evil.example/reports"',
+        "Content-Security-Policy-Report-Only": "default-src 'none'; report-uri /x",
+    }
+    asked = [("header", f"{name}: {value}") for name, value in set_by_upstream.items()]
+
+    answers = [
+        await http.get(path, params=asked, headers=people.alice.cookie)
+        for path in ("/api/respond", "/vscode/respond")
+    ]
+
+    for answer in answers:
+        assert answer.status_code == 200
+        assert [name for name in set_by_upstream if name in answer.headers] == []
+
+
 async def test_every_ingress_answer_sandboxed(http, gateway, people):
     await running(gateway, people.alice, people.org)
     page = [
@@ -465,21 +515,38 @@ async def test_every_ingress_answer_sandboxed(http, gateway, people):
         assert answer.headers["cross-origin-resource-policy"] == "same-origin"
 
 
-async def test_extension_bundles_never_fetched_from_workspace(http, gateway, people, ingress_a):
+async def test_extension_api_answered_by_gateway(http, gateway, people, origin, ingress_a):
     await running(gateway, people.alice, people.org)
-    installed = "/api/canvas-extensions/installed"
-
-    bundles = [
-        await http.get(f"{installed}/{name}/{bundle}", headers=people.alice.cookie)
-        for name, bundle in (("demo", "bundle"), ("demo", "bundl%65"), ("d%65mo", "bundle"))
+    base = "/api/canvas-extensions"
+    # Bundle URLs Canvas would build (encodeURIComponent, then URL resolution) for names a
+    # workspace's own listing could return: "demo", "a/b", "..", "." and "".
+    from_names = [
+        f"{base}/installed/demo/bundle",
+        f"{base}/installed/a%2Fb/bundle",
+        f"{base}/bundle",
+        f"{base}/installed/bundle",
+        f"{base}/installed//bundle",
     ]
-    listing = await http.get(installed, headers=people.alice.cookie)
+    other_spellings = [
+        "/api//canvas-extensions/installed/demo/bundle",
+        "/api%2Fcanvas-extensions/installed/demo/bundle",
+        "/api/Canvas-Extensions/installed/demo/bundle",
+        f"{base}/installed/demo/%2e%2e/demo/bundle",
+    ]
 
-    # Canvas would import the agent-writable bundle as a script in this origin.
-    assert [r.status_code for r in bundles] == [403, 403, 403]
-    assert {r.headers["content-type"] for r in bundles} == {"application/json"}
-    assert [r.path for r in ingress_a.requests if "canvas-extensions" in r.path] == [installed]
-    assert listing.status_code == 404  # still the workspace's answer (the fake has none)
+    refused = [await http.get(path, headers=people.alice.cookie) for path in from_names]
+    respelled = [await http.get(path, headers=people.alice.cookie) for path in other_spellings]
+    install = await http.post(
+        f"{base}/install", json={"source": "github:x/y"}, headers=people.alice.canvas(origin)
+    )
+    listing = await http.get(f"{base}/installed", headers=people.alice.cookie)
+
+    # Canvas would import a bundle as a script in this origin, and the agent can write it: the
+    # gateway answers the whole extension API itself, and lists nothing to import.
+    assert [r.status_code for r in [*refused, install]] == [403] * 6
+    assert [r.status_code for r in respelled] == [403, 403, 403, 400]
+    assert (listing.status_code, listing.json()) == (200, {"canvas_extensions": []})
+    assert not [seen for seen in ingress_a.requests if "canvas-extensions" in seen.path]
 
 
 async def test_expired_session_api_401_json(http, server, gateway, driver, people, origin):
@@ -751,18 +818,26 @@ async def test_service_workers_confined_to_the_editor(http, gateway, people, ing
     worker_from_api = await http.get("/api/sw.js", headers=as_worker)
     worker_from_editor = await http.get("/vscode/respond", headers=as_worker)
     from_api = await http.get("/api/respond", **widening("/"))
-    from_editor = await http.get("/vscode/respond", **widening("/"))
-    escaping = await http.get("/vscode/respond", **widening("/vscode/%2e%2e/"))
-    within = await http.get("/vscode/respond", **widening("/vscode/stable/"))
+    from_editor = [
+        await http.get("/vscode/respond", **widening(scope))
+        for scope in (
+            "/",
+            "/vscode/stable/",
+            "/vscode/%2e%2e/",
+            "/vscode/x%3F/../..",
+            "/vscode/x%23/../../",
+            "/vscode/.\t./",
+        )
+    ]
 
     # A worker script from the workspace's API could control every page here, /login included.
     assert worker_from_api.status_code == 403
     assert ingress_a.seen("/api/sw.js") == []
     assert worker_from_editor.status_code == 200
-    for answer in (from_api, from_editor, escaping):
-        assert answer.status_code == 200
-        assert "service-worker-allowed" not in answer.headers
-    assert within.headers["service-worker-allowed"] == "/vscode/stable/"
+    assert (from_api.status_code, from_api.headers.get_list("service-worker-allowed")) == (200, [])
+    # Whatever scope the editor asks for, its workers get exactly /vscode/.
+    for answer in from_editor:
+        assert answer.headers.get_list("service-worker-allowed") == ["/vscode/"]
 
 
 # --- readiness and Canvas --------------------------------------------------------------------
@@ -940,6 +1015,77 @@ async def test_failed_start_waits_for_retry_or_cool_down(
     await until(lambda: len(driver.start_calls) == 3)
 
 
+async def test_unreachable_workspace_untouched_and_restart_recovers(
+    http, gateway, driver, people, origin, ingress_a, editor
+):
+    ws = await running(gateway, people.alice, people.org)
+    key = session_key(gateway, ws)
+    long_ago = clock.utcnow() - timedelta(days=1)
+    async with gateway.db() as db:
+        await db.execute(update(Workspace).values(last_active_at=long_ago))
+    # Its container runs, but nothing answers on its ingress any more...
+    nothing = bind_loopback()
+    driver.upstreams[people.alice.user.id] = (f"http://{LOOPBACK}:{nothing.getsockname()[1]}", "")
+    nothing.close()
+
+    async def answers_again() -> None:  # ...until the container starts again.
+        driver.route(people.alice.user.id, ingress_a, editor)
+
+    driver.start_hook = answers_again
+    writes = {**people.alice.cookie, "Origin": origin, "X-Requested-With": "openhands-edition"}
+
+    api = await http.get("/api/echo/x", headers=people.alice.cookie)
+    status = await http.get(f"{V1}/workspace/status", headers=people.alice.cookie)
+    page = await http.get("/", headers=people.alice.cookie)
+    started = await http.post(f"{V1}/workspace/start", headers=writes)
+    await asyncio.sleep(0.2)  # long enough for any start it triggered to reach the driver
+
+    not_answering = api.json()["detail"]
+    assert (api.status_code, api.json()["status"]) == (503, "running")
+    assert not_answering != "Workspace is starting"
+    assert status.json() == {"status": "running", "error": not_answering}
+    # The starting page shows it, and its "Try again" restarts a running workspace.
+    assert not_answering in page.text and 'data-status="running"' in page.text
+    assert '"/api/edition/v1/workspace/restart"' in page.text
+    assert started.status_code == 202 and len(driver.start_calls) == 1  # a start changes nothing
+    last_active = clock.as_utc((await workspace_row(gateway, ws.id)).last_active_at)
+    assert last_active < long_ago + timedelta(seconds=1)  # an unanswered request is no activity
+
+    restart = await http.post(f"{V1}/workspace/restart", headers=writes)
+
+    assert restart.status_code == 202
+    await until(lambda: len(driver.start_calls) == 2)
+    assert await status_until(http, people.alice, "running", clear=True)
+    assert ("stop", ws.id) in driver.calls
+    assert (await http.get("/api/echo/x", headers=people.alice.cookie)).status_code == 200
+    assert session_key(gateway, await workspace_row(gateway, ws.id)) == key  # keys kept
+
+
+async def test_dead_workspace_started_again_answers_without_restart(
+    http, gateway, driver, people, ingress_a, editor
+):
+    ws = await running(gateway, people.alice, people.org)
+    # Its container died, and nothing answers on its ingress...
+    driver.containers[ws.id].status = "exited"
+    nothing = bind_loopback()
+    driver.upstreams[people.alice.user.id] = (f"http://{LOOPBACK}:{nothing.getsockname()[1]}", "")
+    nothing.close()
+
+    async def answers_again() -> None:  # ...until the container starts again.
+        driver.route(people.alice.user.id, ingress_a, editor)
+
+    driver.start_hook = answers_again
+
+    unanswered = await http.get("/api/echo/x", headers=people.alice.cookie)
+
+    # The start that request triggered brings it back: a new run, no longer reported.
+    assert unanswered.status_code == 503
+    assert await status_until(http, people.alice, "running", clear=True)
+    page = await http.get("/", headers=people.alice.cookie)
+    assert "__AGENT_CANVAS_EDITION__" in page.text
+    assert len(driver.start_calls) == 2 and ("stop", ws.id) not in driver.calls
+
+
 async def test_head_page_load_never_starts(http, driver, people):
     head = await http.head("/conversations/abc", headers=people.alice.cookie)
     await asyncio.sleep(0.2)  # long enough for a triggered start to reach the driver
@@ -953,10 +1099,11 @@ async def test_workspace_status_reads_without_starting_and_start_returns_202(
 ):
     status = await http.get(f"{V1}/workspace/status", headers=people.alice.cookie)
     forged = await http.post(f"{V1}/workspace/start", headers=people.alice.cookie)
+    forged_restart = await http.post(f"{V1}/workspace/restart", headers=people.alice.cookie)
 
     assert status.status_code == 200
     assert status.json() == {"status": "stopped", "error": None}
-    assert forged.status_code == 403
+    assert forged.status_code == forged_restart.status_code == 403
     assert driver.start_calls == []
     assert await workspaces_of(gateway, people.alice.user) == []
 

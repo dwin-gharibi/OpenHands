@@ -11,8 +11,11 @@ HTTP and WebSocket alike, a request:
 4. reaches the caller's own workspace in that org and no other. While it is not running, the
    answer is 503 with ``Retry-After`` and a start is triggered; right after a failed start, the
    answer reports the failure and nothing starts until the cool-down ends or the person retries.
+   A running workspace that does not answer is reported as such (503) and is not touched: if a
+   start does not bring it back, the person restarts it.
 
-Extension bundles and service worker scripts are never fetched from a workspace (403).
+The gateway answers the Canvas extension API itself, and refuses service worker scripts from the
+ingress (``rules``): neither is ever forwarded.
 """
 
 import logging
@@ -77,6 +80,24 @@ def not_ready(state: WorkspaceState | None) -> JSONResponse:
     return answer(503, rules.WORKSPACE_STARTING, {"Retry-After": str(rules.RETRY_AFTER_S)})
 
 
+def not_answering() -> JSONResponse:
+    """503 for a running workspace that did not answer."""
+    return JSONResponse(
+        {"detail": rules.WORKSPACE_NOT_ANSWERING, "status": "running"},
+        status_code=503,
+        headers={"Retry-After": str(rules.RETRY_AFTER_S)},
+    )
+
+
+def extensions_answer(request: Request) -> Response:
+    """The Canvas extension API, answered by the gateway: Canvas would run an extension's code
+    in this origin, and the agent can write it. Canvas polls the listing, which is empty, so it
+    never asks for a bundle; everything else is refused."""
+    if request.method in ("GET", "HEAD") and rules.is_extensions_listing(request.url.path):
+        return JSONResponse(rules.EMPTY_EXTENSIONS_LISTING)
+    return answer(403, rules.EXTENSIONS_REFUSED)
+
+
 def editor_enabled(conn: HTTPConnection) -> bool:
     return conn.app.state.gateway.settings.editor_enabled
 
@@ -110,6 +131,8 @@ async def proxy_http(request: Request, upstream: Upstream) -> Response:
         enforce_csrf_form(request, identity)
     if identity.org is None:
         raise HTTPException(403, rules.NO_ACTIVE_ORG)
+    if upstream is Upstream.INGRESS and rules.is_extensions_api(path):
+        return extensions_answer(request)
     if upstream is Upstream.INGRESS and (request.method, path) == (
         "POST",
         rules.WORKSPACE_SESSION_PATH,
@@ -123,17 +146,18 @@ async def proxy_http(request: Request, upstream: Upstream) -> Response:
         return not_ready(state)
     try:
         base_url = await _upstream_base(gateway, ws, upstream)
-        await gateway.workspaces.touch(ws.id)
         key = session_key(gateway.crypto, ws) if upstream is Upstream.INGRESS else None
         headers = rules.request_headers(request, upstream, key)
-        return await gateway.proxy.forward(request, upstream, base_url, headers)
+        response = await gateway.proxy.forward(request, upstream, base_url, headers)
     except UpstreamUnavailable:
-        # Its container stopped or died: a start recovers it (ensure_running notices).
-        gateway.proxy.trigger_start(ws.id)
-        return not_ready(None)
+        _did_not_answer(gateway, ws, state)
+        return not_answering()
     except UpstreamFailed as exc:
         log.warning("Workspace %s did not answer: %s", ws.id, exc)
         return answer(502, NOT_ANSWERED)
+    gateway.proxy.answered(ws.id)
+    await gateway.workspaces.touch(ws.id)  # activity: the workspace answered
+    return response
 
 
 async def ingress_socket(websocket: WebSocket) -> None:
@@ -185,13 +209,14 @@ async def proxy_socket(websocket: WebSocket, upstream: Upstream) -> None:
         await ws_proxy.deny(websocket, answer(exc.response.status_code, "The workspace refused"))
         return
     except (UpstreamUnavailable, OSError, TimeoutError):
-        gateway.proxy.trigger_start(ws.id)
-        await ws_proxy.deny(websocket, not_ready(None))
+        _did_not_answer(gateway, ws, state)
+        await ws_proxy.deny(websocket, not_answering())
         return
     except InvalidHandshake as exc:
         log.warning("Workspace %s did not answer a socket: %s", ws.id, type(exc).__name__)
         await ws_proxy.deny(websocket, answer(502, NOT_ANSWERED))
         return
+    gateway.proxy.answered(ws.id)
     async with connection:
         await websocket.accept(subprotocol=connection.subprotocol)
         await gateway.workspaces.touch(ws.id)
@@ -201,6 +226,14 @@ async def proxy_socket(websocket: WebSocket, upstream: Upstream) -> None:
             auth_key=key,
             on_activity=lambda: gateway.workspaces.touch(ws.id),
         )
+
+
+def _did_not_answer(gateway, ws: Workspace, state: WorkspaceState | None) -> None:
+    """Remember the running workspace as not answering, and start it: a stopped or dead
+    container, or (Docker mode) a lost network attachment, recovers that way. A container that
+    runs but does not answer needs a restart (``POST /api/edition/v1/workspace/restart``)."""
+    gateway.proxy.did_not_answer(ws.id, state)
+    gateway.proxy.trigger_start(ws.id)
 
 
 async def _upstream_base(gateway, ws: Workspace, upstream: Upstream) -> str:

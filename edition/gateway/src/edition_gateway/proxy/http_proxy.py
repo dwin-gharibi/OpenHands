@@ -3,6 +3,7 @@ client for every workspace upstream and the workspace starts it triggered."""
 
 import asyncio
 import logging
+from datetime import datetime
 from urllib.parse import quote
 
 import httpx
@@ -42,6 +43,9 @@ class WorkspaceProxy:
     streams can stay open. ``own_workspace`` is the only way the proxy finds a workspace, and it
     starts the workspace in the background when it is not running (but not again right after a
     failed start).
+
+    A running workspace the proxy could not reach is remembered as not answering until a request
+    gets through or it runs anew; only a restart helps when its container still runs.
     """
 
     def __init__(
@@ -51,6 +55,9 @@ class WorkspaceProxy:
         self._transport = transport
         self._client: httpx.AsyncClient | None = None
         self._starts: dict[str, asyncio.Task] = {}
+        self._restarts: dict[str, asyncio.Task] = {}
+        # Workspace id -> when the run that did not answer began (its row's ``since``).
+        self._not_answering: dict[str, datetime | None] = {}
 
     @property
     def client(self) -> httpx.AsyncClient:
@@ -82,22 +89,42 @@ class WorkspaceProxy:
             self.trigger_start(ws.id)
         return ws, state
 
+    def not_answering(self, ws_id: str, state: WorkspaceState | None) -> bool:
+        """Whether this run of a running workspace did not answer the proxy."""
+        return (
+            is_running(state)
+            and ws_id in self._not_answering
+            and self._not_answering[ws_id] == state.since  # type: ignore[union-attr]
+        )
+
+    def did_not_answer(self, ws_id: str, state: WorkspaceState | None) -> None:
+        self._not_answering[ws_id] = state.since if state is not None else None
+
+    def answered(self, ws_id: str) -> None:
+        self._not_answering.pop(ws_id, None)
+
     def trigger_start(self, ws_id: str) -> None:
         """Start the workspace in the background, one start per workspace at a time. A failure
         is logged here and recorded on the workspace row, which the status endpoint reports."""
-        current = self._starts.get(ws_id)
-        if current is not None and not current.done():
-            return
-        task = asyncio.create_task(self._start(ws_id), name=f"edition-proxy-start-{ws_id}")
-        self._starts[ws_id] = task
-        task.add_done_callback(lambda done: self._forget(ws_id, done))
+        self._spawn(self._starts, ws_id, self._start(ws_id), "start")
 
-    def _forget(self, ws_id: str, task: asyncio.Task) -> None:
-        if self._starts.get(ws_id) is task:
-            del self._starts[ws_id]
+    def trigger_restart(self, ws_id: str) -> None:
+        """Stop the workspace if it runs or starts, then start it again, in the background and
+        once at a time; its keys and volumes stay. For a running workspace that does not answer,
+        whose container a start would leave as it is."""
+        self._spawn(self._restarts, ws_id, self._restart(ws_id), "restart")
+
+    def _spawn(self, tasks: dict[str, asyncio.Task], ws_id: str, work, kind: str) -> None:
+        current = tasks.get(ws_id)
+        if current is not None and not current.done():
+            work.close()
+            return
+        task = asyncio.create_task(work, name=f"edition-proxy-{kind}-{ws_id}")
+        tasks[ws_id] = task
+        task.add_done_callback(lambda done: _forget(tasks, ws_id, done))
 
     async def _start(self, ws_id: str) -> None:
-        # Only lock-taking path of the proxy: never called from a handler the workspace reaches.
+        # Lock-taking paths of the proxy: never reached from a handler the workspace calls.
         try:
             await self.manager.ensure_running(ws_id)
         except WorkspaceError as exc:
@@ -106,14 +133,25 @@ class WorkspaceProxy:
         except Exception as exc:
             log.error("Workspace %s did not start: %s", ws_id, type(exc).__name__)
 
+    async def _restart(self, ws_id: str) -> None:
+        try:
+            ws = await self.manager.get(ws_id)
+            if ws is not None and ws.status in ("running", "starting"):
+                await self.manager.stop(ws)
+            self.answered(ws_id)
+        except Exception as exc:
+            log.error("Workspace %s could not be stopped: %s", ws_id, type(exc).__name__)
+        await self._start(ws_id)
+
     async def aclose(self) -> None:
-        """Cancel the waits for triggered starts (the starts themselves belong to the workspace
-        manager) and close the HTTP client."""
-        tasks = list(self._starts.values())
+        """Cancel the waits for triggered starts and restarts (a start itself belongs to the
+        workspace manager) and close the HTTP client."""
+        tasks = [*self._starts.values(), *self._restarts.values()]
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
         self._starts.clear()
+        self._restarts.clear()
         if self._client is not None:
             await self._client.aclose()
             self._client = None
@@ -157,6 +195,11 @@ class WorkspaceProxy:
 
 def is_running(state: WorkspaceState | None) -> bool:
     return state is not None and state.status == "running"
+
+
+def _forget(tasks: dict[str, asyncio.Task], ws_id: str, task: asyncio.Task) -> None:
+    if tasks.get(ws_id) is task:
+        del tasks[ws_id]
 
 
 def cool_down_left(state: WorkspaceState | None) -> float:

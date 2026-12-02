@@ -225,7 +225,7 @@ class FakeIngressServer(Upstream):
     - ``/api/echo/...``: the request as received;
     - ``/api/respond``: an answer as the query describes it (``_as_told``);
     - ``/api/stream``: ``SSE_EVENTS`` server-sent events, ``SSE_GAP_S`` apart;
-    - ``/api/conversations/{id}/workspace[/...]``: an agent-written HTML page;
+    - ``/api/conversations/{id}/workspace[/...]``: an agent-written file (``_workspace_file``);
     - WebSocket ``/sockets/...``: see ``Upstream._echo_socket``.
     """
 
@@ -264,12 +264,24 @@ class FakeIngressServer(Upstream):
             return StreamingResponse(self._events(), media_type="text/event-stream")
         parts = path.split("/")
         if parts[1:3] == ["api", "conversations"] and parts[4:5] == ["workspace"]:
-            return Response(
+            return self._workspace_file(request)
+        return JSONResponse({"detail": f"no route {request.method} {path}"}, status_code=404)
+
+    @staticmethod
+    def _workspace_file(request: Request) -> Response:
+        """An agent-written file: a PDF for ``*.pdf``, else an HTML page. ``?also=<type>`` adds
+        a second Content-Type header."""
+        if request.url.path.endswith(".pdf"):
+            response = Response(b"%PDF-1.4\n%%EOF\n", media_type="application/pdf")
+        else:
+            response = Response(
                 '<!doctype html><script>fetch("/api/edition/v1/me")</script>',
                 media_type="text/html",
                 headers={"Content-Security-Policy": "default-src *"},
             )
-        return JSONResponse({"detail": f"no route {request.method} {path}"}, status_code=404)
+        if "also" in request.query_params:
+            response.raw_headers.append((b"content-type", request.query_params["also"].encode()))
+        return response
 
     async def _agent_server(self, request: Request, seen: Seen) -> Response:
         target = f"http://{self.name}{seen.raw_path}" + (f"?{seen.query}" if seen.query else "")

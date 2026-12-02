@@ -28,7 +28,8 @@ person, for example by calling the edition API to create an API key.
 - **When to turn it on:** only where every person can trust what their agents do, such as a
   single-person or trial installation.
 - **What else to know:** the editor's address also carries the workspace's own session key
-  (`tkn=`). That key only works through the gateway, which replaces it on every request.
+  (`tkn=`). Sending that key through the gateway gains nothing: the gateway replaces it on every
+  request.
 
 Phase 6 will serve the editor, and workspace files, from a separate origin. That removes this
 risk.

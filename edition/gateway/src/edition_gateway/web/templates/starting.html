@@ -1,7 +1,7 @@
 {% extends "base.html" %}
 {% block title %}Starting your workspace - OpenHands{% endblock %}
 {% block body %}
-<div data-testid="edition-starting">
+<div data-testid="edition-starting" data-status="{{ status }}">
 <h1>Starting your workspace</h1>
 <p id="starting-state" role="status" aria-live="polite">{% if error %}Your workspace could not be started.{% else %}This can take a minute the first time.{% endif %}</p>
 <p id="starting-error" class="error"{% if not error %} hidden{% endif %}>{{ error or "" }}</p>
@@ -12,6 +12,10 @@
 (function () {
   var statusUrl = {{ status_url|tojson }};
   var startUrl = {{ start_url|tojson }};
+  var restartUrl = {{ restart_url|tojson }};
+  // The workspace's status as last seen: a running workspace that does not answer is
+  // restarted; any other is started.
+  var status = {{ status|tojson }};
   var state = document.getElementById("starting-state");
   var error = document.getElementById("starting-error");
   var retry = document.getElementById("starting-retry");
@@ -32,8 +36,8 @@
     error.hidden = true;
     retry.hidden = true;
   }
-  function start() {
-    return fetch(startUrl, {
+  function post(url) {
+    return fetch(url, {
       method: "POST",
       credentials: "same-origin",
       headers: { "X-Requested-With": "openhands-edition" },
@@ -54,16 +58,17 @@
       })
       .then(function (body) {
         if (body === "signed-out") return;
-        if (body && body.status === "running") {
+        if (body) status = body.status;
+        if (body && body.status === "running" && !body.error) {
           window.location.reload();
           return;
         }
-        if (body && body.status === "error") {
+        if (body && body.error) {
           showError(body.error);  // wait for "Try again"
           return;
         }
         if (body) showStarting();
-        if (body && body.status === "stopped") start();
+        if (body && body.status === "stopped") post(startUrl);
         schedule();
       })
       .catch(schedule);
@@ -71,7 +76,7 @@
 
   retry.addEventListener("click", function () {
     showStarting();
-    start().then(schedule, schedule);
+    post(status === "running" ? restartUrl : startUrl).then(schedule, schedule);
   });
   schedule();
 }());

@@ -8,6 +8,8 @@ good, everything else is revalidated. Any other GET (or HEAD) is a page load:
 - no active org: a page saying so, with a sign-out link; no workspace is started;
 - the workspace not running: the starting page, which polls until it runs. A GET starts it
   (not within the cool-down after a failed start: the page shows the failure and a retry);
+- the workspace running but not answering the proxy: the starting page, which says so and whose
+  retry restarts it;
 - otherwise ``index.html``, with the runtime flags Canvas reads injected before its first script.
 """
 
@@ -123,21 +125,28 @@ async def page_load(request: Request) -> Response:
         return render("no_org.html", 403)
     gateway = request.app.state.gateway
     # A HEAD (a link checker, a prefetch) only looks: it never starts the workspace.
-    _, state = await gateway.proxy.own_workspace(identity, start=request.method == "GET")
+    ws, state = await gateway.proxy.own_workspace(identity, start=request.method == "GET")
     if not is_running(state):
         return starting_page(state)
+    if gateway.proxy.not_answering(ws.id, state):
+        return starting_page(state, rules.WORKSPACE_NOT_ANSWERING)
     return canvas_index(gateway.settings)
 
 
-def starting_page(state: WorkspaceState | None) -> HTMLResponse:
-    """Polls the workspace status every 2 s and reloads once it runs; shows a failed start."""
+def starting_page(state: WorkspaceState | None, error: str | None = None) -> HTMLResponse:
+    """Polls the workspace status every 2 s and reloads once it runs and answers; shows a
+    failed start, or a running workspace that does not answer, with a way to try again."""
     nonce = secrets.token_urlsafe(16)
+    if error is None and state is not None and state.status == "error":
+        error = state.error
     response = render(
         "starting.html",
         nonce=nonce,
-        error=state.error if state is not None and state.status == "error" else None,
+        status=state.status if state is not None else "stopped",
+        error=error,
         status_url=f"{PREFIX}/workspace/status",
         start_url=f"{PREFIX}/workspace/start",
+        restart_url=f"{PREFIX}/workspace/restart",
     )
     response.headers["Content-Security-Policy"] = STARTING_CSP.format(nonce=nonce)
     return response

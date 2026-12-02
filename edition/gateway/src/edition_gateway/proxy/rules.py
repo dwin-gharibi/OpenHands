@@ -3,24 +3,34 @@
 A workspace belongs to the person using it, but the agent inside can be steered by what it
 reads, and it controls everything the workspace sends back. So:
 
-- nothing that identifies the person to the gateway (cookies, ``Authorization``, a session key)
-  reaches a workspace, which gets its own credential instead;
-- nothing a workspace sets on the browser (cookies, CORS grants, service-worker scopes, the
-  gateway's sign-in mark) reaches it, except the editor's own ``openhands_editor_*`` cookies
-  and service workers under ``/vscode``;
-- every ingress answer is sandboxed: opened as a page, its scripts cannot act as the person.
-  Canvas reads those answers with fetch, XHR, EventSource and WebSocket, where a response's
-  Content-Security-Policy has no effect;
-- code from the workspace that Canvas would run in this origin (extension bundles) and service
-  worker scripts are refused;
-- forwarding headers are rebuilt from the request the gateway received, never trusted.
+- **Requests to a workspace:** they carry nothing that identifies the person to the gateway
+  (cookies, ``Authorization``, a session key): the ingress gets the workspace's own key, the
+  editor only its own ``openhands_editor_*`` cookies. Hop-by-hop and forwarding headers are
+  dropped, and forwarding headers are rebuilt from the request the gateway received.
+- **Answered by the gateway itself, never forwarded:** the Canvas extension API (an empty
+  listing, else 403: Canvas would run an extension's code in this origin, and the agent can
+  write it) and service worker scripts from the ingress (403).
+- **Answers relayed to the browser:**
+  - From either upstream, no hop-by-hop headers, nor any header that would change the
+    browser's state for the whole site or report on it (``_NEVER_RELAYED``: the gateway's own
+    sign-in mark, ``Clear-Site-Data``, ``Strict-Transport-Security``, ``Refresh``, ``Link``,
+    ``Alt-Svc``, ``NEL``, ``Report-To``, ``Reporting-Endpoints``, CSP report-only).
+  - From the ingress, no cookies, CORS grants or service-worker scope, and every answer
+    sandboxed: CSP ``sandbox`` (replacing the workspace's own policy on workspace files, added
+    beside it elsewhere), ``nosniff`` and CORP ``same-origin``. Canvas reads those answers with
+    fetch, XHR, EventSource and WebSocket, where a response's CSP has no effect. A workspace
+    file that is exactly ``application/pdf`` gets no CSP, leaving it to the browser's built-in
+    PDF viewer, as Canvas's preview expects: ``nosniff`` keeps the browser from reading it as
+    anything else, and a PDF's own scripts run in the viewer, not in this origin.
+  - From the editor, only its own cookies; any service-worker scope becomes exactly
+    ``/vscode/``; ``Referrer-Policy: no-referrer`` (its URLs carry a token).
 """
 
 import json
 import re
 from collections.abc import Iterable
 from enum import Enum
-from urllib.parse import unquote, unquote_plus
+from urllib.parse import unquote_plus
 
 from starlette.requests import HTTPConnection
 
@@ -41,6 +51,7 @@ SESSION_KEY_PARAM = "session_api_key"
 
 NO_ACTIVE_ORG = "No active organization"
 WORKSPACE_STARTING = "Workspace is starting"
+WORKSPACE_NOT_ANSWERING = "The workspace is not answering"
 EXTENSIONS_REFUSED = "Canvas extensions from the workspace cannot run in this deployment"
 SERVICE_WORKERS_REFUSED = "Service workers from the workspace are not allowed"
 RETRY_AFTER_S = 3
@@ -52,13 +63,16 @@ LOGIN_VALUE = "login"
 RELAYED_SCOPE_KEY = "edition.relayed"
 
 _WORKSPACE_FILES = re.compile(r"^/api/conversations/[^/]+/workspace(/|$)")
-# The entrypoint of an installed Canvas extension, which Canvas imports as a module.
-_EXTENSION_BUNDLE = re.compile(r"^/api/canvas-extensions/installed/[^/]+/bundle/?$")
+EXTENSIONS_API = "/api/canvas-extensions"
+EXTENSIONS_LISTING = EXTENSIONS_API + "/installed"
+EMPTY_EXTENSIONS_LISTING = {"canvas_extensions": []}  # what the Agent Server's listing returns
 SANDBOX_POLICY = "sandbox"
 NOSNIFF = "nosniff"
 SAME_ORIGIN = "same-origin"
 NO_REFERRER = "no-referrer"
 SERVICE_WORKER_ALLOWED = "service-worker-allowed"
+EDITOR_WORKER_SCOPE = VSCODE_BASE_PATH + "/"
+PDF = "application/pdf"
 
 HOP_BY_HOP = frozenset(
     {
@@ -78,8 +92,24 @@ HOP_BY_HOP = frozenset(
 _NOT_FORWARDED = frozenset(
     {"host", "cookie", "authorization", "x-session-api-key", "forwarded", "expect"}
 )
-# Response headers the gateway's own server sets, or only the gateway may set.
-_SERVER_SET = frozenset({"date", "server", LOGIN_HEADER.lower()})
+# Response headers never relayed from a workspace: set by the gateway's own server, or only by
+# the gateway, or changing the browser's state for the whole site (or reporting on it).
+_NEVER_RELAYED = frozenset(
+    {
+        "date",
+        "server",
+        LOGIN_HEADER.lower(),
+        "clear-site-data",
+        "strict-transport-security",
+        "refresh",
+        "link",
+        "alt-svc",
+        "nel",
+        "report-to",
+        "reporting-endpoints",
+        "content-security-policy-report-only",
+    }
+)
 
 
 def is_internal_only(path: str) -> bool:
@@ -103,16 +133,31 @@ def is_workspace_file(path: str) -> bool:
 
 
 def refusal(conn: HTTPConnection, upstream: Upstream) -> str | None:
-    """Why an ingress request is never forwarded, or None. Canvas imports an extension's bundle
-    as a script in this origin, and the agent can write it; a service worker script would let a
-    page control every path here, ``/login`` included. ``conn``'s path is decoded."""
-    if upstream is not Upstream.INGRESS:
-        return None
-    if _EXTENSION_BUNDLE.match(conn.url.path):
-        return EXTENSIONS_REFUSED
-    if conn.headers.get("service-worker", "").strip().lower() == "script":
+    """Why an ingress request is refused outright, or None: a service worker script from the
+    workspace would let a page control every path here, ``/login`` included."""
+    if upstream is Upstream.INGRESS and (
+        conn.headers.get("service-worker", "").strip().lower() == "script"
+    ):
         return SERVICE_WORKERS_REFUSED
     return None
+
+
+def _canonical(path: str) -> str:
+    """A decoded path as the extension rules compare it: repeated slashes collapsed, any case."""
+    return re.sub(r"/{2,}", "/", path).lower()
+
+
+def is_extensions_api(path: str) -> bool:
+    """Whether a decoded path is in the Canvas extension API, however it is spelled. Canvas
+    builds those paths from extension names the workspace lists, so a name can make them
+    anything under it: the gateway answers the whole subtree."""
+    canonical = _canonical(path)
+    return canonical == EXTENSIONS_API or canonical.startswith(EXTENSIONS_API + "/")
+
+
+def is_extensions_listing(path: str) -> bool:
+    """Whether a decoded path is the listing of installed extensions, which Canvas polls."""
+    return _canonical(path) == EXTENSIONS_LISTING
 
 
 def forwarded_headers(conn: HTTPConnection) -> list[tuple[str, str]]:
@@ -181,48 +226,51 @@ def response_headers(
     raw: Iterable[tuple[bytes, bytes]], upstream: Upstream, path: str
 ) -> list[tuple[bytes, bytes]]:
     """Headers of a workspace answer as the browser gets them (``path`` is the decoded request
-    path).
-
-    From either upstream: no hop-by-hop headers, no sign-in mark, and cookies only the
-    editor's own. From the ingress: no CORS grants and no service-worker scope, and every
-    answer sandboxed (CSP ``sandbox``, ``nosniff``, CORP ``same-origin``); on agent-written
-    files the sandbox replaces the workspace's own policy, elsewhere it is added to it. From the
-    editor: a service-worker scope only within ``/vscode/``, and ``no-referrer`` (its URLs
-    carry a token), as the official image's ingress serves it."""
+    path); the module docstring says which and why."""
     decoded = [(name.decode("latin-1").lower(), value) for name, value in raw]
     listed = _connection_tokens(
         value.decode("latin-1") for name, value in decoded if name == "connection"
     )
     ingress = upstream is Upstream.INGRESS
-    own_policy_dropped = ingress and is_workspace_file(path)
+    workspace_file = ingress and is_workspace_file(path)
+    content_types = [value for name, value in decoded if name == "content-type"]
+    # Exactly one Content-Type, exactly the PDF type: the browser cannot read it as a page.
+    previewable_pdf = workspace_file and [t.strip().lower() for t in content_types] == [
+        PDF.encode()
+    ]
+    worker_scope = False
     kept = []
     for name, value in decoded:
-        if name in HOP_BY_HOP or name in listed or name in _SERVER_SET:
+        if name in HOP_BY_HOP or name in listed or name in _NEVER_RELAYED:
             continue
         if name == "set-cookie":
             if not ingress and _cookie_name(value).startswith(EDITOR_COOKIE_PREFIX):
                 kept.append((b"set-cookie", value))
             continue
         if name == SERVICE_WORKER_ALLOWED:
-            if not ingress and _within_editor(value):
-                kept.append((name.encode(), value))
+            worker_scope = True  # dropped from the ingress, replaced for the editor (below)
             continue
         if ingress and (
             name.startswith("access-control-")
             or name in ("x-content-type-options", "cross-origin-resource-policy")
-            or (name == "content-security-policy" and own_policy_dropped)
+            or (name == "content-security-policy" and workspace_file)
         ):
             continue
         if not ingress and name == "referrer-policy":
             continue
         kept.append((name.encode("latin-1"), value))
     if ingress:
+        if not previewable_pdf:
+            kept.append((b"content-security-policy", SANDBOX_POLICY.encode()))
         kept += [
-            (b"content-security-policy", SANDBOX_POLICY.encode()),
             (b"x-content-type-options", NOSNIFF.encode()),
             (b"cross-origin-resource-policy", SAME_ORIGIN.encode()),
         ]
     else:
+        if worker_scope:
+            # Never derived from the editor's value: parsers disagree on encoded '?', '#' and
+            # tabs around dot segments, so any scope it asks for becomes exactly this.
+            kept.append((SERVICE_WORKER_ALLOWED.encode(), EDITOR_WORKER_SCOPE.encode()))
         kept.append((b"referrer-policy", NO_REFERRER.encode()))
     return kept
 
@@ -259,15 +307,3 @@ def _connection_tokens(values: Iterable[str]) -> set[str]:
 
 def _cookie_name(set_cookie: bytes) -> str:
     return set_cookie.decode("latin-1").partition("=")[0].strip()
-
-
-def _within_editor(service_worker_allowed: bytes) -> bool:
-    """Whether a ``Service-Worker-Allowed`` scope stays under ``/vscode/``, read as the browser
-    resolves it: percent-decoded, with dot segments, query and fragment."""
-    scope = unquote(service_worker_allowed.decode("latin-1").strip())
-    scope = scope.partition("#")[0].partition("?")[0]
-    return (
-        scope.startswith(VSCODE_BASE_PATH + "/")
-        and "\\" not in scope
-        and not has_dot_segment(scope)
-    )
