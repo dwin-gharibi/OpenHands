@@ -1,0 +1,25 @@
+{
+  "exported": {
+    "version": 1,
+    "kind": "automation",
+    "spec": {
+      "name": "Issue follow-up",
+      "trigger": {
+        "type": "event",
+        "source": "github",
+        "on": "issues.opened",
+        "destination": "continue_conversation"
+      },
+      "enabled": true,
+      "prompt": "Follow up on the event."
+    }
+  },
+  "patch": {
+    "trigger": {
+      "type": "event",
+      "source": "github",
+      "on": "issues.opened"
+    },
+    "enabled": false
+  }
+}
