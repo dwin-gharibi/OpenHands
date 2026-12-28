@@ -1,0 +1,33 @@
+{
+  "run": "after",
+  "remote": "https://gitlab.example.com:8443/acme/widgets.git",
+  "configured": "https://gitlab.example.com:8443",
+  "links": [
+    "https://gitlab.example.com:8443/acme/widgets",
+    "https://gitlab.example.com:8443/acme/widgets/-/tree/main",
+    "https://gitlab.example.com:8443/acme/widgets",
+    "https://gitlab.example.com:8443/acme/widgets/-/tree/main"
+  ],
+  "rows": [
+    [
+      "Composer repository",
+      "https://gitlab.example.com:8443/acme/widgets"
+    ],
+    [
+      "Composer branch",
+      "https://gitlab.example.com:8443/acme/widgets/-/tree/main"
+    ],
+    [
+      "Overview repository",
+      "https://gitlab.example.com:8443/acme/widgets"
+    ],
+    [
+      "Overview branch",
+      "https://gitlab.example.com:8443/acme/widgets/-/tree/main"
+    ]
+  ],
+  "requests": [
+    "https://gitlab.example.com:8443/api/v4/projects/acme%2Fwidgets/merge_requests?state=opened&per_page=30"
+  ],
+  "scope": "Agent Canvas 1.60.0 with checkout sources"
+}
