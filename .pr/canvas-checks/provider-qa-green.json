@@ -1,0 +1,47 @@
+{
+  "original": {
+    "url": "git@gitlab.example.com:acme/tools.git",
+    "ref": "release",
+    "provider": "gitlab"
+  },
+  "exported": {
+    "version": 1,
+    "kind": "automation",
+    "spec": {
+      "name": "GitLab release notes",
+      "trigger": {
+        "type": "event",
+        "source": "github",
+        "on": "issues.opened"
+      },
+      "enabled": true,
+      "prompt": "Follow up on the event.",
+      "repository": "git@gitlab.example.com:acme/tools.git",
+      "branch": "release"
+    }
+  },
+  "created": {
+    "name": "GitLab release notes",
+    "prompt": "Follow up on the event.",
+    "trigger": {
+      "type": "event",
+      "source": "agent-canvas-import",
+      "on": "pending.be126b8c-89e9-45a7-8c08-d316684009c9"
+    },
+    "repos": [
+      {
+        "url": "git@gitlab.example.com:acme/tools.git",
+        "ref": "release",
+        "provider": "gitlab"
+      }
+    ]
+  },
+  "patch": {
+    "trigger": {
+      "type": "event",
+      "source": "github",
+      "on": "issues.opened"
+    },
+    "enabled": false
+  }
+}
