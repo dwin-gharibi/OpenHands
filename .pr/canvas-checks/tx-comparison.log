@@ -1,0 +1,12 @@
+md after matches UTC before and UTC after byte for byte
+md differs from LA before only for first event timestamp
+9f77cb70625547d9964373f7fceda09145829e838a83ca95e5afd6dd750379aa  /tmp/tx-after-Los_Angeles.md
+9f77cb70625547d9964373f7fceda09145829e838a83ca95e5afd6dd750379aa  /tmp/tx-after-UTC.md
+9b6ed9de6c37a1a6649dc5c8f91ad9e6f58569535a567969c175bb5ef70a37dd  /tmp/tx-before-Los_Angeles.md
+9f77cb70625547d9964373f7fceda09145829e838a83ca95e5afd6dd750379aa  /tmp/tx-before-UTC.md
+html after matches UTC before and UTC after byte for byte
+html differs from LA before only for first event timestamp
+8c531f1c54c912d465c770067c99c956d85916de1d36acf07150823a9dacdb7e  /tmp/tx-after-Los_Angeles.html
+8c531f1c54c912d465c770067c99c956d85916de1d36acf07150823a9dacdb7e  /tmp/tx-after-UTC.html
+51d9ec451da882707b1776f49c9cbf2dee7c8ea780ff92d1c8930e36d8263860  /tmp/tx-before-Los_Angeles.html
+8c531f1c54c912d465c770067c99c956d85916de1d36acf07150823a9dacdb7e  /tmp/tx-before-UTC.html
