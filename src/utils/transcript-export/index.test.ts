@@ -309,6 +309,20 @@ describe("conversation transcript export", () => {
     expect(markdown).toContain("## Assistant");
   });
 
+  it.each([
+    ["Markdown", eventsToMarkdown],
+    ["HTML", eventsToHtml],
+  ] as const)("uses the chat timestamp convention in %s", (_, render) => {
+    vi.stubEnv("TZ", "America/Los_Angeles");
+    try {
+      const event = { ...userMessage, timestamp: "2026-06-01T12:00:00.123456" };
+      const result = render([event], defaultOptions);
+      expect(result).toContain("2026-06-01T12:00:00.123Z");
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
   it("honors tool-detail and timestamp options in both formats", () => {
     const events = [userMessage, terminalAction, terminalObservation("passed")];
     const options = {

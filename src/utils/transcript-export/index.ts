@@ -22,6 +22,7 @@ import {
   isUserRejectObservation,
 } from "#/types/agent-server/type-guards";
 import { handleEventForUI } from "#/utils/handle-event-for-ui";
+import { parseEventTimestamp } from "#/utils/format-event-timestamp";
 import { markdownFence } from "#/utils/markdown-fence";
 import { shouldRenderEvent } from "#/components/conversation-events/chat/event-content-helpers/should-render-event";
 import { parseMessageFromEvent } from "#/components/conversation-events/chat/event-content-helpers/parse-message-from-event";
@@ -124,10 +125,8 @@ const cleanInlineText = (value: string): string =>
 const truncate = (value: string, maxLength = 100): string =>
   value.length > maxLength ? `${value.slice(0, maxLength)}…` : value;
 
-const formatTimestamp = (timestamp: string): string => {
-  const date = new Date(timestamp);
-  return Number.isNaN(date.getTime()) ? timestamp : date.toISOString();
-};
+const formatTimestamp = (timestamp: string): string =>
+  parseEventTimestamp(timestamp)?.toISOString() ?? timestamp;
 
 const escapeHtml = (value: string): string =>
   value
