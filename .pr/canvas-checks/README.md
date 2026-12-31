@@ -11,3 +11,5 @@ What is simulated:
 - The failed message request in the Home check is a 503 returned by `server.mjs`.
 
 The `after-*` build contains all of the fixes together.
+
+`organization-switch.mjs` answers the Cloud requests itself, with different repositories for the organizations Alpha and Beta. It searches for `app` in Alpha, switches to Beta in the sidebar and searches again.
