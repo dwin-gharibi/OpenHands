@@ -247,6 +247,41 @@ describe("uploadFilesToConversation", () => {
     });
   });
 
+  it("keeps files that share a name apart", async () => {
+    const first = makeFile("config.json");
+    const second = makeFile("Config.json");
+    const taken = makeFile("config-1.json");
+    const bare = makeFile("LICENSE");
+    const bareCopy = makeFile("LICENSE");
+
+    const result = await uploadFilesToConversation("conv-1", [
+      first,
+      second,
+      taken,
+      bare,
+      bareCopy,
+    ]);
+
+    const uploads = fileUploadMock.mock.calls.map(([file, path]) => [
+      file,
+      path.split("/").at(-1),
+    ]);
+    expect(uploads).toEqual([
+      [first, "config.json"],
+      [second, "Config-1.json"],
+      [taken, "config-1-1.json"],
+      [bare, "LICENSE"],
+      [bareCopy, "LICENSE-1"],
+    ]);
+    expect(result.uploaded_files).toEqual([
+      "config.json",
+      "Config-1.json",
+      "config-1-1.json",
+      "LICENSE",
+      "LICENSE-1",
+    ]);
+  });
+
   it("uploads files in bounded batches", async () => {
     let activeUploads = 0;
     let maxActiveUploads = 0;

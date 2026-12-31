@@ -135,6 +135,19 @@ export async function uploadFilesToConversation(
   });
 }
 
+function claimUploadFileName(fileName: string, claimed: Set<string>): string {
+  const safeName = getSafeUploadFileName(fileName);
+  const dot = safeName.lastIndexOf(".");
+  const stem = dot > 0 ? safeName.slice(0, dot) : safeName;
+  const extension = dot > 0 ? safeName.slice(dot) : "";
+  let name = safeName;
+  for (let copy = 1; claimed.has(name.toLowerCase()); copy += 1) {
+    name = `${stem}-${copy}${extension}`;
+  }
+  claimed.add(name.toLowerCase());
+  return name;
+}
+
 async function uploadFilesToRuntime(options: {
   conversationId: string;
   files: File[];
@@ -153,16 +166,17 @@ async function uploadFilesToRuntime(options: {
     }),
   );
 
+  const claimedNames = new Set<string>();
   const uploadFile = async (file: File) => {
     try {
-      const safeName = getSafeUploadFileName(file.name);
+      const safeName = claimUploadFileName(file.name, claimedNames);
       // @spec WUP-001 — Build an absolute upload path that's anchored against
       // the agent-server's home dir (when `workingDir` is relative) instead
       // of the filesystem root. Without this, default conversations whose
       // working_dir is `workspace/project/<hex>` (relative) land at
       // `/workspace/project/<hex>/...` on the agent-server, which on macOS
       // and fresh containers is a read-only mount.
-      const uploadPath = await buildWorkspaceUploadPath(file.name, workingDir, {
+      const uploadPath = await buildWorkspaceUploadPath(safeName, workingDir, {
         conversationUrl,
         sessionApiKey,
       });
