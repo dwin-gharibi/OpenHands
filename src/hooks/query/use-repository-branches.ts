@@ -2,6 +2,7 @@ import { useInfiniteQuery, InfiniteData } from "@tanstack/react-query";
 import GitService from "#/api/git-service/git-service.api";
 import { BranchPage } from "#/types/git";
 import { Provider } from "#/types/settings";
+import { useActiveBackend } from "#/contexts/active-backend-context";
 
 export const useRepositoryBranchesPaginated = (
   repository: string | null,
@@ -9,6 +10,7 @@ export const useRepositoryBranchesPaginated = (
   selectedProvider?: Provider,
   gitProviderId?: number | null,
 ) => {
+  const active = useActiveBackend();
   return useInfiniteQuery<
     BranchPage,
     Error,
@@ -24,6 +26,8 @@ export const useRepositoryBranchesPaginated = (
       perPage,
       selectedProvider,
       gitProviderId ?? null,
+      active.backend.id,
+      active.orgId,
     ],
     queryFn: async ({ pageParam }) => {
       if (!repository || !selectedProvider) {
