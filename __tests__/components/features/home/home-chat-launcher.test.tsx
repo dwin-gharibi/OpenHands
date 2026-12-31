@@ -1329,6 +1329,27 @@ describe("HomeChatLauncher", () => {
     );
   });
 
+  it("hands the prompt back when sending the attachments fails", async () => {
+    mockImages = [new File(["x"], "shot.png", { type: "image/png" })];
+    vi.spyOn(
+      AgentServerConversationService,
+      "createConversation",
+    ).mockResolvedValue(makeConversationResponse());
+    sendMessageWithAttachments.mockRejectedValue(new Error("Upload failed"));
+
+    renderLauncher();
+    await userEvent.setup().click(screen.getByTestId("stub-chat-submit"));
+
+    await waitFor(() =>
+      expect(mockDisplayErrorToast).toHaveBeenCalledWith("Upload failed"),
+    );
+    expect(mockRestoreMessageToInputIfEmpty).toHaveBeenCalledWith(
+      "hello world",
+    );
+    expect(mockClearAllFiles).not.toHaveBeenCalled();
+    expect(mockNavigate).not.toHaveBeenCalled();
+  });
+
   it("surfaces a toast and skips navigation when conversation creation fails", async () => {
     vi.spyOn(
       AgentServerConversationService,

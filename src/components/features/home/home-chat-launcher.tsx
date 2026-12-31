@@ -619,6 +619,7 @@ export function HomeChatLauncher() {
               if (ownsLaunch()) clearAllFiles();
             } catch (error) {
               displayErrorToast(error instanceof Error ? error.message : null);
+              if (ownsLaunch()) restoreMessageToInputIfEmpty(message);
               return;
             }
           }
