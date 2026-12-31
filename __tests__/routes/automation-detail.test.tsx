@@ -1,8 +1,19 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import React from "react";
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import {
+  act,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+} from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import {
+  focusManager,
+  onlineManager,
+  QueryClient,
+  QueryClientProvider,
+} from "@tanstack/react-query";
 import { MemoryRouter, Route, Routes } from "react-router";
 import { HttpError } from "@openhands/typescript-client";
 import { AUTOMATION_CATALOG } from "@openhands/extensions/automations";
@@ -519,6 +530,54 @@ describe("AutomationDetail — key-value store", () => {
       screen.queryByText("AUTOMATIONS$DETAIL$KV_CONFLICT"),
     ).not.toBeInTheDocument();
   });
+
+  it.each([
+    [
+      "the user returns to the tab",
+      () => {
+        focusManager.setFocused(false);
+        focusManager.setFocused(undefined);
+      },
+    ],
+    [
+      "the network reconnects",
+      () => {
+        onlineManager.setOnline(false);
+        onlineManager.setOnline(true);
+      },
+    ],
+  ])(
+    "does not overwrite a run's value with an older edit after %s",
+    async (_event, triggerBackgroundRefetch) => {
+      const user = await openKvDialog([kvEntry("cursor", { page: 7 }, 1)]);
+      editValue("cursor", '{"page": 8}');
+      const written = kvEntry("cursor", { page: 9 }, 2);
+      vi.mocked(AutomationService.getKvEntry).mockResolvedValue(written);
+      vi.mocked(AutomationService.setKvEntries).mockImplementation(
+        async (_id, _changes, ifVersion) => {
+          if (ifVersion !== written.version) {
+            throw new HttpError(409, "Conflict", {
+              detail: { error: "version_mismatch" },
+            });
+          }
+          return { version: written.version + 1, results: [] };
+        },
+      );
+
+      await act(async () => {
+        triggerBackgroundRefetch();
+        await new Promise((resolve) => {
+          setTimeout(resolve, 50);
+        });
+      });
+      await user.click(screen.getByTestId("automation-kv-save"));
+
+      expect(
+        await screen.findByText("AUTOMATIONS$DETAIL$KV_CONFLICT"),
+      ).toBeVisible();
+      expect(screen.getByLabelText("cursor")).toHaveValue('{"page": 8}');
+    },
+  );
 
   it("reports a value that is too large to save", async () => {
     // Arrange
