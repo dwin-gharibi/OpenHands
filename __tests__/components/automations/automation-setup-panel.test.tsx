@@ -2080,6 +2080,36 @@ describe("AutomationSetupPanel", () => {
     );
   });
 
+  it("saves the date the Once field shows after its value is cleared", async () => {
+    vi.mocked(AutomationService.validateDraft).mockResolvedValue({
+      valid: true,
+      errors: [],
+    });
+    const user = userEvent.setup();
+    renderPanel();
+    await user.click(screen.getByTestId("automation-setup-frequency-once"));
+    const dateTime = screen.getByTestId<HTMLInputElement>(
+      "automation-setup-datetime",
+    );
+    fireEvent.change(dateTime, { target: { value: "2027-03-05T10:00" } });
+
+    fireEvent.change(dateTime, { target: { value: "" } });
+    const shown = new Date(dateTime.value);
+    await user.click(screen.getByTestId("automation-setup-test"));
+
+    await waitFor(() =>
+      expect(AutomationService.validateDraft).toHaveBeenCalledWith(
+        expect.objectContaining({
+          draft: expect.objectContaining({
+            trigger: expect.objectContaining({
+              schedule: `${shown.getMinutes()} ${shown.getHours()} ${shown.getDate()} ${shown.getMonth() + 1} *`,
+            }),
+          }),
+        }),
+      ),
+    );
+  });
+
   it("starts a Custom schedule from the preset it replaces", async () => {
     const user = userEvent.setup();
     renderPanel();
